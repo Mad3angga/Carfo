@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.0.0 · 17 Desember 2026 · Mesin pencarian cepat, cache mmap, dan batching inferensi
+
+- Indeks pencarian baru (`SearchIndex`) menggunakan inverted index nama file/dialog, normalisasi ASCII cepat, peringkat tie-break tersimpan, dan komputasi vektor FP16 ARM64 NEON (`SIMD8<Float16>`) tersambung satu pass untuk video.
+- Cache vektor biner zero-copy (`CFV3`, `mmap`) dengan verifikasi urutan klip 64-bit dan pemuatan segmen satu pass memangkas waktu muat indeks startup secara signifikan.
+- Persistensi SQLite menyimpan perubahan segmen dan cue secara inkremental (`saveChanges`), men-cache prepared statement, menggunakan `PRAGMA quick_check(1)`, dan memakai `clonefile()` APFS untuk backup cepat.
+- Worker Python memuat EmbeddingGemma 2 secara langsung melalui MLX dan Rust `tokenizers` tanpa memuat `torch`, `transformers`, atau `scipy`, memakai transfer float32 Base64, batas cache Metal 512 MB, batching `images_batch`/`audio_batch`, `max_soft_tokens=70` untuk frame video, dan silence gate RMS konservatif untuk Whisper.
+- Komunikasi Swift ↔ worker diganti dari polling 15 ms menjadi pembacaan pipa berbasis event (`DispatchSourceRead`), dengan pre-warm worker saat panel pencarian dibuka dan debounce 0 ms untuk kueri yang sudah tersimpan di cache.
+- Pindai folder diparalelkan dengan `TaskGroup` terbatas; ekstraksi audio klip dilakukan sekali dan dipotong langsung dengan `sliceWAV` tanpa dekode ulang.
+- Versi aplikasi menjadi **3.0.0**, build **5**.
+
 ## 2.0.2 · 4 November 2026 · Optimasi pipeline dan akurasi indexing
 
 - Audio klip diekstrak sekali ke berkas WAV master per klip. Pembacaan segmen dan transkripsi berikutnya melakukan seek langsung melalui parameter offset dan durasi tanpa membuka ulang decoder berkali-kali.
