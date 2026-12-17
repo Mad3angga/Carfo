@@ -50,6 +50,7 @@ struct WorkProgress {
 final class AppModel: ObservableObject {
     @Published var library: LibraryManifest {
         didSet {
+            searchIndexDirty = true
             if mergingClips {
                 // Scan batches update their ID map and counts together before publishing.
             } else if let index = mutatingClipIndex {
@@ -57,6 +58,7 @@ final class AppModel: ObservableObject {
             } else {
                 stats = LibraryStats(library.clips)
                 clipPositions = Dictionary(library.clips.indices.map { (library.clips[$0].id, $0) }, uniquingKeysWith: { first, _ in first })
+                folderNames = Dictionary(library.folders.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
             }
         }
     }
@@ -64,6 +66,35 @@ final class AppModel: ObservableObject {
     private var mutatingClipIndex: Int?
     private var mergingClips = false
     private var clipPositions: [UUID: Int] = [:]
+    private var folderNames: [UUID: String] = [:]
+    private var cachedSearchIndex: SearchIndex?
+    private var searchIndexDirty = true
+    private var warmUpTask: Task<Void, Never>?
+
+    func folderName(for id: UUID) -> String {
+        folderNames[id] ?? library.folders.first { $0.id == id }?.name ?? "Lokal"
+    }
+
+    func currentSearchIndex() -> SearchIndex {
+        if !searchIndexDirty, let cached = cachedSearchIndex {
+            return cached
+        }
+        let built = SearchIndex(clips: library.clips)
+        cachedSearchIndex = built
+        searchIndexDirty = false
+        return built
+    }
+
+    func warmEngineIfNeeded() {
+        guard !isLoading, !isWorking, installation.isAvailable, indexMatchesModel else { return }
+        let idx = currentSearchIndex()
+        guard idx.hasVectors(for: mode) else { return }
+        warmUpTask?.cancel()
+        let engine = self.engine
+        warmUpTask = Task(priority: .utility) {
+            await engine.warmUp()
+        }
+    }
     @Published private(set) var isLoading = true
     private var startupTask: Task<Void, Never>?
     private let startupBegan = ContinuousClock.now
@@ -188,25 +219,71 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             defer { self.isLoading = false; self.startupTask = nil }
             do {
-                let metadata = try await Task.detached(priority: .userInitiated) {
-                    guard FileManager.default.fileExists(atPath: store.databaseURL.path) else { return LibraryManifest() }
-                    return try store.database().loadManifest(metadataOnly: true)
-                }.value
-                try Task.checkCancellation()
-                self.library = metadata
-                self.scheduleSearch()
-                self.recordStartupStage("metadataReadyMS")
-                let loaded = try await Task.detached(priority: .userInitiated) { try store.load() }.value
-                try Task.checkCancellation()
-                self.library = loaded
-                self.restoreFolderAccess()
-                self.scheduleSearch()
-                let active = Set(loaded.clips.compactMap(\.thumbnail))
-                await Task.detached(priority: .utility) {
-                    store.pruneThumbnails(keeping: active)
-                    store.cleanWorkingDirectories()
-                }.value
-                self.recordStartupStage("indexReadyMS")
+                let hasSQLite = FileManager.default.fileExists(atPath: store.databaseURL.path)
+                if hasSQLite {
+                    let stage1: (manifest: LibraryManifest, cachedIndex: SearchIndex?) = try await Task.detached(priority: .userInitiated) {
+                        let db = try store.database()
+                        guard db.checkIntegrity(quick: true) else {
+                            store.closeDatabase()
+                            throw LibraryStore.LibraryError.corrupted
+                        }
+                        let meta = try db.loadManifest(metadataOnly: true)
+                        let mapped = store.loadCachedSearchIndex(metadataClips: meta.clips)
+                        return (meta, mapped)
+                    }.value
+                    try Task.checkCancellation()
+                    self.library = stage1.manifest
+                    if let mapped = stage1.cachedIndex {
+                        self.cachedSearchIndex = mapped
+                        self.searchIndexDirty = false
+                    }
+                    self.scheduleSearch()
+                    self.recordStartupStage("metadataReadyMS")
+
+                    // Populate segments & transcripts onto the already-loaded metadata without reading metadata twice
+                    let fullStage: (manifest: LibraryManifest, index: SearchIndex) = try await Task.detached(priority: .userInitiated) {
+                        var full = stage1.manifest
+                        try store.loadSegmentsAndTranscripts(into: &full)
+                        let index = stage1.cachedIndex ?? SearchIndex(clips: full.clips)
+                        return (full, index)
+                    }.value
+                    try Task.checkCancellation()
+                    self.library = fullStage.manifest
+                    self.cachedSearchIndex = fullStage.index
+                    self.searchIndexDirty = false
+                    self.restoreFolderAccess()
+                    self.scheduleSearch()
+                    let active = Set(fullStage.manifest.clips.compactMap(\.thumbnail))
+                    let shouldWriteCache = stage1.cachedIndex == nil && !fullStage.manifest.clips.isEmpty
+                    let builtIndex = fullStage.index
+                    await Task.detached(priority: .utility) {
+                        if shouldWriteCache {
+                            store.saveSearchIndexCache(builtIndex)
+                        }
+                        store.pruneThumbnails(keeping: active)
+                        store.cleanWorkingDirectories()
+                    }.value
+                    self.recordStartupStage("indexReadyMS")
+                } else {
+                    self.recordStartupStage("metadataReadyMS")
+                    let loaded = try await Task.detached(priority: .userInitiated) { try store.load() }.value
+                    try Task.checkCancellation()
+                    let builtIndex = SearchIndex(clips: loaded.clips)
+                    self.library = loaded
+                    self.cachedSearchIndex = builtIndex
+                    self.searchIndexDirty = false
+                    self.restoreFolderAccess()
+                    self.scheduleSearch()
+                    let active = Set(loaded.clips.compactMap(\.thumbnail))
+                    await Task.detached(priority: .utility) {
+                        if !loaded.clips.isEmpty {
+                            store.saveSearchIndexCache(builtIndex)
+                        }
+                        store.pruneThumbnails(keeping: active)
+                        store.cleanWorkingDirectories()
+                    }.value
+                    self.recordStartupStage("indexReadyMS")
+                }
             } catch is CancellationError { return }
             catch {
                 self.loadFailed = true
@@ -242,8 +319,11 @@ final class AppModel: ObservableObject {
         }
     }
     private var dirtyClipIDs = Set<UUID>()
+    private var originalDirtyClips: [UUID: FootageClip] = [:]
     private var needsFullSave = false
     private func updateClip(at index: Int, _ edit: (inout FootageClip) -> Void) {
+        let clip = library.clips[index]
+        if originalDirtyClips[clip.id] == nil { originalDirtyClips[clip.id] = clip }
         mutatingClipIndex = index
         defer { mutatingClipIndex = nil }
         edit(&library.clips[index])
@@ -256,6 +336,8 @@ final class AppModel: ObservableObject {
         let snapshot = library, store = store
         let positions = clipPositions
         let dirty = dirtyClipIDs
+        let originals = originalDirtyClips
+        originalDirtyClips.removeAll()
         let full = forceFull || needsFullSave
         dirtyClipIDs.removeAll()
         needsFullSave = false
@@ -265,7 +347,12 @@ final class AppModel: ObservableObject {
                 if !full && !dirty.isEmpty {
                     let dirtyClips = dirty.compactMap { id in positions[id].map { snapshot.clips[$0] } }
                     if !dirtyClips.isEmpty {
-                        try store.saveClips(dirtyClips)
+                        let replacements = dirtyClips.filter { originals[$0.id] == nil }
+                        let changes = dirtyClips.compactMap { clip in originals[clip.id].map { (previous: $0, current: clip) } }
+                        try store.database().transaction {
+                            try store.saveClips(replacements)
+                            try store.saveChanges(changes)
+                        }
                     }
                 } else {
                     try store.save(snapshot)
@@ -273,7 +360,10 @@ final class AppModel: ObservableObject {
             }
             catch {
                 let message = error.localizedDescription
-                Task { @MainActor in self?.notice = "Indeks belum tersimpan: \(message)" }
+                Task { @MainActor in
+                    self?.needsFullSave = true
+                    self?.notice = "Indeks belum tersimpan: \(message)"
+                }
             }
         }
     }
@@ -293,10 +383,16 @@ final class AppModel: ObservableObject {
     func flushSaves() {
         guard !loadFailed, !isLoading else { return }
         let refreshBackupAfter = !needsFullSave && !dirtyClipIDs.isEmpty
+        let clipsSnapshot = library.clips
         persist()
         let store = store
         if refreshBackupAfter {
-            saveQueue.async { try? store.refreshBackup() }
+            saveQueue.async {
+                try? store.refreshBackup()
+                if !clipsSnapshot.isEmpty {
+                    store.saveSearchIndexCache(SearchIndex(clips: clipsSnapshot))
+                }
+            }
         }
         saveQueue.sync {}
     }
@@ -413,13 +509,30 @@ final class AppModel: ObservableObject {
                         await self?.applyScanProgress(progress, folder: folder, position: position)
                     }
                     // The full report also drops clips whose files were deleted.
+                    let previousFolderClipIDs = Set(library.clips.filter { $0.folderID == folder.id }.map(\.id))
+                    let newFolderClipIDs = Set(report.clips.map(\.id))
+                    let deletedClipIDs = previousFolderClipIDs.subtracting(newFolderClipIDs)
                     var clips = library.clips
                     clips.removeAll { $0.folderID == folder.id }
                     clips += report.clips
                     library.clips = clips
-                    if let index = library.folders.firstIndex(where: { $0.id == folder.id }) { library.folders[index].scannedAt = Date() }
+                    var updatedFolder: CarfoFolder?
+                    if let index = library.folders.firstIndex(where: { $0.id == folder.id }) {
+                        library.folders[index].scannedAt = Date()
+                        updatedFolder = library.folders[index]
+                    }
                     issues += report.errors
-                    persistSoon()
+                    // Persist folder timestamp & deleted clips incrementally without rewriting the entire DB
+                    let store = self.store
+                    let folderToSave = updatedFolder
+                    let toDelete = Array(deletedClipIDs)
+                    if folderToSave != nil || !toDelete.isEmpty {
+                        saveQueue.async {
+                            if let folderToSave { try? store.saveFolder(folderToSave) }
+                            for id in toDelete { try? store.removeClip(id: id) }
+                        }
+                    }
+                    for clip in report.clips { persistSoon(for: clip.id) }
                 } catch is CancellationError { return }
                 catch {
                     issues.append("\(folder.name): \(error.localizedDescription)")
@@ -446,7 +559,7 @@ final class AppModel: ObservableObject {
         let share = progress.total > 0 ? progress.processed * 100 / progress.total : 0
         work?.completed = position * 100 + share
         work?.detail = "\(folder.name) · \(progress.processed)/\(progress.total) file"
-        if !progress.clips.isEmpty { persistSoon() }
+        for clip in progress.clips { persistSoon(for: clip.id) }
     }
     /// Adds or updates clips from a scan in progress. Clips the scan has not reached yet are kept,
     /// so stopping mid-folder loses nothing and the next scan reuses these as cache hits.
@@ -546,25 +659,66 @@ final class AppModel: ObservableObject {
                     guard let clipIndex = clipPositions[candidate.id] else { continue }
                     let frameDecoder = candidate.isVideo ? FrameDecoder(url: candidate.url) : nil
 
+                    // Shared working directory + single full audio extraction per clip (reused for Whisper and audio embeddings)
+                    let temporary = store.directory.appendingPathComponent("Working/\(candidate.id.uuidString)", isDirectory: true)
+                    let needsWorkingDir = !candidate.isImage
+                    if needsWorkingDir {
+                        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+                    }
+                    defer {
+                        if needsWorkingDir { try? FileManager.default.removeItem(at: temporary) }
+                    }
+                    let fullWav = temporary.appendingPathComponent("full_audio.wav")
+                    var fullWavExtracted = false
+                    var audioExtractionAttempted = false
+                    var audioExtractionError: String?
+                    let canExtractFullAudio = candidate.duration > 0 && candidate.duration <= TranscriptionPlan.maximumDuration
+
+                    @MainActor func ensureFullAudioExtracted() async throws -> Bool {
+                        if fullWavExtracted { return true }
+                        guard !audioExtractionAttempted else { return false }
+                        audioExtractionAttempted = true
+                        do {
+                            try await MediaProcessor.audio(url: candidate.url, segment: VideoSegment(start: 0, end: candidate.duration), destination: fullWav)
+                            fullWavExtracted = true
+                            return true
+                        } catch MediaError.noAudio {
+                            updateClip(at: clipIndex) { $0.hasAudio = false }
+                            fullWavExtracted = false
+                            return false
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            fullWavExtracted = false
+                            audioExtractionError = error.localizedDescription
+                            return false
+                        }
+                    }
+
                     // Transcription for audio-bearing clips
                     if (canTranscribe || !candidate.transcripts.isEmpty) && candidate.hasAudio && library.clips[clipIndex].needsTranscript {
                         try Task.checkCancellation()
                         work?.detail = "Transkrip dialog: \(candidate.name)"
                         do {
-                            let temporary = store.directory.appendingPathComponent("Working/\(UUID().uuidString)", isDirectory: true)
-                            try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
-                            defer { try? FileManager.default.removeItem(at: temporary) }
                             if library.clips[clipIndex].transcriptSource == nil && !library.clips[clipIndex].transcripts.isEmpty {
                                 updateClip(at: clipIndex) { $0.transcriptSource = "legacy"; $0.transcribedAt = Date() }
                             }
                             // Existing subtitle or completed speech text only needs missing vectors.
                             if library.clips[clipIndex].transcribedAt == nil && library.clips[clipIndex].transcriptSource != "subtitle" {
                                 let chunks = try TranscriptionPlan.chunks(duration: candidate.duration, resumeAt: library.clips[clipIndex].transcriptOffset)
+                                let useFullWav = canExtractFullAudio ? (try await ensureFullAudioExtracted()) : false
+                                if let err = audioExtractionError, !useFullWav, canExtractFullAudio {
+                                    throw NSError(domain: "CarfoAudio", code: 1, userInfo: [NSLocalizedDescriptionKey: err])
+                                }
                                 for chunk in chunks {
                                     try Task.checkCancellation()
                                     work?.detail = "Transkrip \(candidate.name) · \(timecode(chunk.start))"
                                     let wav = temporary.appendingPathComponent("chunk.wav")
-                                    try await MediaProcessor.audio(url: candidate.url, segment: chunk.extraction, destination: wav)
+                                    if useFullWav {
+                                        try MediaProcessor.sliceWAV(from: fullWav, offset: chunk.extraction.start, duration: chunk.extraction.end - chunk.extraction.start, destination: wav)
+                                    } else {
+                                        try await MediaProcessor.audio(url: candidate.url, segment: chunk.extraction, destination: wav)
+                                    }
                                     let local = try await engine.transcribe(audio: wav, duration: chunk.extraction.end - chunk.extraction.start, chunkSize: 90)
                                     let cues = TranscriptionPlan.cues(local, in: chunk)
                                     updateClip(at: clipIndex) {
@@ -578,8 +732,8 @@ final class AppModel: ObservableObject {
                                 updateClip(at: clipIndex) { $0.transcribedAt = Date() }
                             }
                             let missing = library.clips[clipIndex].transcripts.indices.filter { library.clips[clipIndex].transcripts[$0].embedding == nil }
-                            for batchStart in stride(from: 0, to: missing.count, by: 16) {
-                                let batch = Array(missing[batchStart..<min(missing.count, batchStart + 16)])
+                            for batchStart in stride(from: 0, to: missing.count, by: 64) {
+                                let batch = Array(missing[batchStart..<min(missing.count, batchStart + 64)])
                                 let embeddings = try await engine.embed(documents: batch.map { library.clips[clipIndex].transcripts[$0].text })
                                 updateClip(at: clipIndex) { clip in
                                     for (offset, index) in batch.enumerated() { clip.transcripts[index].embedding = embeddings[offset] }
@@ -610,13 +764,19 @@ final class AppModel: ObservableObject {
                                 if segment.visualEmbedding != nil { continue }
                                 work?.detail = "\(candidate.name)"
                                 let frameURL: URL
-                                if candidate.url.pathExtension.lowercased() == "svg" {
+                                let ext = candidate.url.pathExtension.lowercased()
+                                if ext == "svg" {
                                     let thumbName = candidate.thumbnail ?? "\(candidate.id.uuidString).jpg"
                                     let thumbURL = store.thumbnailDirectory.appendingPathComponent(thumbName)
                                     if !FileManager.default.fileExists(atPath: thumbURL.path) {
                                         try? LibraryScanner.imageThumbnail(url: candidate.url, destination: thumbURL)
                                     }
                                     frameURL = FileManager.default.fileExists(atPath: thumbURL.path) ? thumbURL : candidate.url
+                                } else if FileManager.default.fileExists(atPath: candidate.url.path),
+                                          let thumbName = candidate.thumbnail,
+                                          FileManager.default.fileExists(atPath: store.thumbnailDirectory.appendingPathComponent(thumbName).path) {
+                                    // Reuse hardware-downscaled thumbnail instead of decoding 12-48MP raw originals in Pillow
+                                    frameURL = store.thumbnailDirectory.appendingPathComponent(thumbName)
                                 } else {
                                     frameURL = candidate.url
                                 }
@@ -631,99 +791,213 @@ final class AppModel: ObservableObject {
                                 persistSoon(for: candidate.id)
                             }
                         } else if candidate.isAudio {
-                            let temporary = store.directory.appendingPathComponent("Working/\(candidate.id.uuidString)", isDirectory: true)
-                            try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
-                            defer { try? FileManager.default.removeItem(at: temporary) }
-                            let fullWav = temporary.appendingPathComponent("full_audio.wav")
-                            var fullWavExtracted = false
-                            let canExtractFullAudio = candidate.duration > 0 && candidate.duration <= TranscriptionPlan.maximumDuration
-
-                            for segmentIndex in library.clips[clipIndex].segments.indices {
-                                try Task.checkCancellation()
-                                var segment = library.clips[clipIndex].segments[segmentIndex]
-                                if segment.audioEmbedding != nil { continue }
-                                work?.detail = "\(candidate.name) · \(timecode(segment.start))–\(timecode(segment.end))"
+                            let pendingIndices = library.clips[clipIndex].segments.indices.filter { library.clips[clipIndex].segments[$0].audioEmbedding == nil }
+                            if !pendingIndices.isEmpty {
                                 if canExtractFullAudio {
-                                    if !fullWavExtracted {
-                                        try await MediaProcessor.audio(url: candidate.url, segment: VideoSegment(start: 0, end: candidate.duration), destination: fullWav)
-                                        fullWavExtracted = true
+                                    let extracted = try await ensureFullAudioExtracted()
+                                    if !extracted, let err = audioExtractionError {
+                                        throw NSError(domain: "CarfoAudio", code: 1, userInfo: [NSLocalizedDescriptionKey: err])
                                     }
-                                    segment.audioEmbedding = try await engine.embed(audio: fullWav, offset: segment.start, duration: segment.end - segment.start)
+                                    if extracted {
+                                        for batchStart in stride(from: 0, to: pendingIndices.count, by: 8) {
+                                            try Task.checkCancellation()
+                                            let batch = Array(pendingIndices[batchStart..<min(pendingIndices.count, batchStart + 8)])
+                                            let firstSeg = library.clips[clipIndex].segments[batch[0]]
+                                            let lastSeg = library.clips[clipIndex].segments[batch[batch.count - 1]]
+                                            work?.detail = "\(candidate.name) · \(timecode(firstSeg.start))–\(timecode(lastSeg.end))"
+                                            let segSpecs = batch.map { idx -> (offset: Double, duration: Double) in
+                                                let s = library.clips[clipIndex].segments[idx]
+                                                return (offset: s.start, duration: s.end - s.start)
+                                            }
+                                            let vectors = try await engine.embedAudioBatch(audio: fullWav, segments: segSpecs)
+                                            updateClip(at: clipIndex) { clip in
+                                                for (pos, idx) in batch.enumerated() {
+                                                    clip.segments[idx].audioEmbedding = vectors[pos]
+                                                }
+                                            }
+                                            work?.completed += batch.count
+                                            completedMediaUnits += batch.count
+                                            persistSoon(for: candidate.id)
+                                        }
+                                    }
                                 } else {
-                                    let segmentWav = temporary.appendingPathComponent("segment-\(segmentIndex).wav")
-                                    defer { try? FileManager.default.removeItem(at: segmentWav) }
-                                    try await MediaProcessor.audio(url: candidate.url, segment: segment, destination: segmentWav)
-                                    segment.audioEmbedding = try await engine.embed(audio: segmentWav, offset: 0, duration: segment.end - segment.start)
+                                    for segmentIndex in pendingIndices {
+                                        try Task.checkCancellation()
+                                        var segment = library.clips[clipIndex].segments[segmentIndex]
+                                        work?.detail = "\(candidate.name) · \(timecode(segment.start))–\(timecode(segment.end))"
+                                        let segmentWav = temporary.appendingPathComponent("segment-\(segmentIndex).wav")
+                                        defer { try? FileManager.default.removeItem(at: segmentWav) }
+                                        try await MediaProcessor.audio(url: candidate.url, segment: segment, destination: segmentWav)
+                                        segment.audioEmbedding = try await engine.embed(audio: segmentWav, offset: 0, duration: segment.end - segment.start)
+                                        updateClip(at: clipIndex) { $0.segments[segmentIndex] = segment }
+                                        work?.completed += 1
+                                        completedMediaUnits += 1
+                                        persistSoon(for: candidate.id)
+                                    }
                                 }
-                                updateClip(at: clipIndex) { $0.segments[segmentIndex] = segment }
-                                work?.completed += 1
-                                completedMediaUnits += 1
-                                persistSoon(for: candidate.id)
                             }
                             if library.clips[clipIndex].isIndexed {
                                 updateClip(at: clipIndex) { $0.indexedAt = Date(); $0.indexError = nil }
                                 persistSoon(for: candidate.id)
                             }
                         } else {
-                            // Video indexing: embed frames + audio
-                            let temporary = store.directory.appendingPathComponent("Working/\(candidate.id.uuidString)", isDirectory: true)
-                            try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
-                            defer { try? FileManager.default.removeItem(at: temporary) }
-                            let fullWav = temporary.appendingPathComponent("full_audio.wav")
-                            var fullWavExtracted = false
-                            var audioExtractionAttempted = false
-                            var audioExtractionError: String?
-                            let canExtractFullAudio = candidate.duration > 0 && candidate.duration <= TranscriptionPlan.maximumDuration
+                            // Video indexing: batched visual frames (max_soft_tokens=70 + CPU/GPU overlap) + batched audio embeddings
+                            let visualPending = library.clips[clipIndex].segments.indices.filter { library.clips[clipIndex].segments[$0].visualEmbedding == nil }
+                            let videoBatchSize = 4
+                            let visualBatches: [[Int]] = stride(from: 0, to: visualPending.count, by: videoBatchSize).map {
+                                Array(visualPending[$0..<min(visualPending.count, $0 + videoBatchSize)])
+                            }
 
-                            for segmentIndex in library.clips[clipIndex].segments.indices {
-                                try Task.checkCancellation()
-                                var segment = library.clips[clipIndex].segments[segmentIndex]
-                                let clipHasAudio = library.clips[clipIndex].hasAudio
-                                if segment.visualEmbedding != nil && (!clipHasAudio || segment.audioEmbedding != nil) { continue }
-                                work?.detail = "\(candidate.name) · \(timecode(segment.start))–\(timecode(segment.end))"
-                                if segment.visualEmbedding == nil {
-                                    let frames = try await MediaProcessor.frames(url: candidate.url, segment: segment, directory: temporary, decoder: frameDecoder)
-                                    segment.visualEmbedding = try await engine.embed(frames: frames)
-                                    updateClip(at: clipIndex) { $0.segments[segmentIndex] = segment }
-                                    persistSoon(for: candidate.id)
-                                    for frame in frames { try? FileManager.default.removeItem(at: frame) }
+                            @MainActor func decodeVisualBatch(_ indices: [Int], batchTag: Int) async throws -> [[URL]] {
+                                guard let decoder = frameDecoder else { throw MediaError.exportFailed }
+                                var times: [Double] = []
+                                var counts: [Int] = []
+                                times.reserveCapacity(indices.count * 3)
+                                counts.reserveCapacity(indices.count)
+                                for segIdx in indices {
+                                    let seg = library.clips[clipIndex].segments[segIdx]
+                                    let sampleTimes = SegmentPlanner.sampleTimes(in: seg)
+                                    counts.append(sampleTimes.count)
+                                    times.append(contentsOf: sampleTimes)
                                 }
-                                if library.clips[clipIndex].hasAudio && segment.audioEmbedding == nil {
+                                let flatURLs = try await decoder.write(times: times, directory: temporary, prefix: "b\(batchTag)")
+                                var grouped: [[URL]] = []
+                                grouped.reserveCapacity(indices.count)
+                                var offset = 0
+                                for count in counts {
+                                    grouped.append(Array(flatURLs[offset..<(offset + count)]))
+                                    offset += count
+                                }
+                                return grouped
+                            }
+
+                            // Pipeline: decode batch N+1 on Media Engine while embedding batch N on MLX GPU
+                            if !visualBatches.isEmpty {
+                                var currentFrames = try await decodeVisualBatch(visualBatches[0], batchTag: 0)
+                                for bIdx in visualBatches.indices {
+                                    try Task.checkCancellation()
+                                    let batch = visualBatches[bIdx]
+                                    let firstSeg = library.clips[clipIndex].segments[batch[0]]
+                                    let lastSeg = library.clips[clipIndex].segments[batch[batch.count - 1]]
+                                    work?.detail = "\(candidate.name) · \(timecode(firstSeg.start))–\(timecode(lastSeg.end))"
+
+                                    let nextBatchTask: Task<[[URL]], Error>?
+                                    if bIdx + 1 < visualBatches.count {
+                                        let nextIndices = visualBatches[bIdx + 1]
+                                        let nextTag = bIdx + 1
+                                        let segmentsSnapshot = nextIndices.map { library.clips[clipIndex].segments[$0] }
+                                        let decoder = frameDecoder
+                                        let dir = temporary
+                                        nextBatchTask = Task.detached(priority: .utility) {
+                                            guard let decoder else { throw MediaError.exportFailed }
+                                            var times: [Double] = []
+                                            var counts: [Int] = []
+                                            for seg in segmentsSnapshot {
+                                                let t = SegmentPlanner.sampleTimes(in: seg)
+                                                counts.append(t.count)
+                                                times.append(contentsOf: t)
+                                            }
+                                            let flat = try await decoder.write(times: times, directory: dir, prefix: "b\(nextTag)")
+                                            var grouped: [[URL]] = []
+                                            var off = 0
+                                            for c in counts {
+                                                grouped.append(Array(flat[off..<(off + c)]))
+                                                off += c
+                                            }
+                                            return grouped
+                                        }
+                                    } else {
+                                        nextBatchTask = nil
+                                    }
+
+                                    let framesToEmbed = currentFrames
+                                    let vectors: [[Float]]
+                                    do {
+                                        vectors = try await engine.embedImageBatch(items: framesToEmbed, maxSoftTokens: 70)
+                                    } catch {
+                                        nextBatchTask?.cancel()
+                                        for group in framesToEmbed { for u in group { try? FileManager.default.removeItem(at: u) } }
+                                        throw error
+                                    }
+                                    for group in framesToEmbed { for u in group { try? FileManager.default.removeItem(at: u) } }
+
+                                    updateClip(at: clipIndex) { clip in
+                                        for (pos, idx) in batch.enumerated() {
+                                            clip.segments[idx].visualEmbedding = vectors[pos]
+                                        }
+                                    }
+                                    if !library.clips[clipIndex].hasAudio {
+                                        work?.completed += batch.count
+                                        completedMediaUnits += batch.count
+                                    } else {
+                                        let newlyDone = batch.filter { library.clips[clipIndex].segments[$0].audioEmbedding != nil }.count
+                                        work?.completed += newlyDone
+                                        completedMediaUnits += newlyDone
+                                    }
+                                    persistSoon(for: candidate.id)
+
+                                    if let nextBatchTask {
+                                        currentFrames = try await nextBatchTask.value
+                                    }
+                                }
+                            }
+
+                            // Batched audio embeddings for video clips with audio
+                            if library.clips[clipIndex].hasAudio {
+                                let audioPending = library.clips[clipIndex].segments.indices.filter { library.clips[clipIndex].segments[$0].audioEmbedding == nil }
+                                if !audioPending.isEmpty {
                                     if canExtractFullAudio {
-                                        if !audioExtractionAttempted {
-                                            audioExtractionAttempted = true
-                                            do {
-                                                try await MediaProcessor.audio(url: candidate.url, segment: VideoSegment(start: 0, end: candidate.duration), destination: fullWav)
-                                                fullWavExtracted = true
-                                            } catch MediaError.noAudio {
-                                                updateClip(at: clipIndex) { $0.hasAudio = false }
-                                                fullWavExtracted = false
-                                            } catch {
-                                                fullWavExtracted = false
-                                                audioExtractionError = error.localizedDescription
+                                        let extracted = try await ensureFullAudioExtracted()
+                                        if extracted {
+                                            for batchStart in stride(from: 0, to: audioPending.count, by: 8) {
+                                                try Task.checkCancellation()
+                                                let batch = Array(audioPending[batchStart..<min(audioPending.count, batchStart + 8)])
+                                                let firstSeg = library.clips[clipIndex].segments[batch[0]]
+                                                let lastSeg = library.clips[clipIndex].segments[batch[batch.count - 1]]
+                                                work?.detail = "\(candidate.name) · \(timecode(firstSeg.start))–\(timecode(lastSeg.end))"
+                                                let segSpecs = batch.map { idx -> (offset: Double, duration: Double) in
+                                                    let s = library.clips[clipIndex].segments[idx]
+                                                    return (offset: s.start, duration: s.end - s.start)
+                                                }
+                                                let vectors = try await engine.embedAudioBatch(audio: fullWav, segments: segSpecs)
+                                                updateClip(at: clipIndex) { clip in
+                                                    for (pos, idx) in batch.enumerated() {
+                                                        clip.segments[idx].audioEmbedding = vectors[pos]
+                                                    }
+                                                }
+                                                let newlyDone = batch.filter { library.clips[clipIndex].segments[$0].visualEmbedding != nil }.count
+                                                work?.completed += newlyDone
+                                                completedMediaUnits += newlyDone
+                                                persistSoon(for: candidate.id)
                                             }
                                         }
-                                        if fullWavExtracted {
-                                            segment.audioEmbedding = try await engine.embed(audio: fullWav, offset: segment.start, duration: segment.end - segment.start)
-                                        }
                                     } else if audioExtractionError == nil {
-                                        let segmentWav = temporary.appendingPathComponent("segment-\(segmentIndex).wav")
-                                        defer { try? FileManager.default.removeItem(at: segmentWav) }
-                                        do {
-                                            try await MediaProcessor.audio(url: candidate.url, segment: segment, destination: segmentWav)
-                                            segment.audioEmbedding = try await engine.embed(audio: segmentWav, offset: 0, duration: segment.end - segment.start)
-                                        } catch MediaError.noAudio {
-                                            updateClip(at: clipIndex) { $0.hasAudio = false }
-                                        } catch {
-                                            audioExtractionError = error.localizedDescription
+                                        for segmentIndex in audioPending {
+                                            try Task.checkCancellation()
+                                            var segment = library.clips[clipIndex].segments[segmentIndex]
+                                            let segmentWav = temporary.appendingPathComponent("segment-\(segmentIndex).wav")
+                                            defer { try? FileManager.default.removeItem(at: segmentWav) }
+                                            do {
+                                                try await MediaProcessor.audio(url: candidate.url, segment: segment, destination: segmentWav)
+                                                segment.audioEmbedding = try await engine.embed(audio: segmentWav, offset: 0, duration: segment.end - segment.start)
+                                                updateClip(at: clipIndex) { $0.segments[segmentIndex] = segment }
+                                                if segment.visualEmbedding != nil {
+                                                    work?.completed += 1
+                                                    completedMediaUnits += 1
+                                                }
+                                                persistSoon(for: candidate.id)
+                                            } catch MediaError.noAudio {
+                                                updateClip(at: clipIndex) { $0.hasAudio = false }
+                                                break
+                                            } catch {
+                                                audioExtractionError = error.localizedDescription
+                                                break
+                                            }
                                         }
                                     }
                                 }
-                                updateClip(at: clipIndex) { $0.segments[segmentIndex] = segment }
-                                work?.completed += 1
-                                completedMediaUnits += 1
-                                persistSoon(for: candidate.id)
                             }
+
                             if library.clips[clipIndex].isIndexed {
                                 updateClip(at: clipIndex) { $0.indexedAt = Date(); $0.indexError = nil }
                             } else if let audioExtractionError {
@@ -824,46 +1098,50 @@ final class AppModel: ObservableObject {
         if text.isEmpty && mode != .dialogue {
             isSearching = false; results = []; selectedID = nil; stopPreview(); return
         }
-        let selectedMode = mode, filter = folderFilter, clips = library.clips
+        let selectedMode = mode, filter = folderFilter
+        let index = currentSearchIndex()
 
-        // Phase 1 (Instant): Immediate filename and lexical text search without waiting for model
-        let instantMatches = SearchEngine.search(clips: clips, query: text, mode: selectedMode, folderID: filter)
+        // Phase 1 (Instant): Pre-normalized inverted-index lexical search without waiting for model
+        let instantMatches = index.search(query: text, mode: selectedMode, folderID: filter)
         results = instantMatches
         semanticSearch = false
         if selectedID == nil || !instantMatches.contains(where: { $0.id == selectedID }) {
             select(instantMatches.first?.id)
         }
 
-        let hasVectors = clips.contains { clip in
-            if selectedMode == .dialogue {
-                return clip.hasAudio && (clip.segments.contains { $0.audioEmbedding != nil } || clip.transcripts.contains { $0.embedding != nil })
-            }
-            return clip.segments.contains { seg in
-                switch selectedMode {
-                case .video: return clip.mediaType == .video && (seg.visualEmbedding != nil || seg.audioEmbedding != nil)
-                case .visual: return clip.mediaType == .image && seg.visualEmbedding != nil
-                case .sound: return (clip.mediaType == .audio || (clip.mediaType == .video && clip.hasAudio)) && seg.audioEmbedding != nil
-                case .dialogue: return clip.hasAudio && (seg.audioEmbedding != nil || clip.transcripts.contains { $0.embedding != nil })
-                }
-            }
-        }
+        // O(1) vector availability check via SearchIndex counters
+        let hasVectors = index.hasVectors(for: selectedMode)
         let canDoSemantic = !text.isEmpty && installation.isAvailable && indexMatchesModel && hasVectors
         guard canDoSemantic else {
             isSearching = false
             return
         }
 
+        // Fast path: 0 ms debounce when query embedding is already in queryCache (repeat query or mode switch)
+        let key = selectedMode.rawValue + ":" + text
+        if let cachedVector = queryCache[key] {
+            let embedding: [Float]? = selectedMode == .dialogue ? nil : cachedVector
+            let textEmbedding: [Float]? = selectedMode == .dialogue ? cachedVector : nil
+            let matches = index.search(query: text, mode: selectedMode, folderID: filter, embedding: embedding, textEmbedding: textEmbedding)
+            semanticSearch = true
+            results = matches
+            isSearching = false
+            if selectedID == nil || !matches.contains(where: { $0.id == selectedID }) {
+                select(matches.first?.id)
+            }
+            return
+        }
+
         isSearching = true
 
-        // Phase 2 (Asynchronous): Semantic model embedding and vector reranking
+        // Phase 2 (Asynchronous): Semantic model embedding and BLAS vector reranking
         searchTask = Task(priority: .userInitiated) {
             do {
-                try await Task.sleep(for: .milliseconds(200))
+                try await Task.sleep(for: .milliseconds(120))
                 try Task.checkCancellation()
 
                 var embedding: [Float]?
                 var textEmbedding: [Float]?
-                let key = selectedMode.rawValue + ":" + text
                 if selectedMode == .dialogue {
                     if let cached = queryCache[key] { textEmbedding = cached }
                     else {
@@ -884,7 +1162,7 @@ final class AppModel: ObservableObject {
                 try Task.checkCancellation()
 
                 let matches = await Task.detached(priority: .userInitiated) {
-                    SearchEngine.search(clips: clips, query: text, mode: selectedMode, folderID: filter, embedding: embedding, textEmbedding: textEmbedding)
+                    index.search(query: text, mode: selectedMode, folderID: filter, embedding: embedding, textEmbedding: textEmbedding)
                 }.value
                 try Task.checkCancellation()
 
@@ -977,6 +1255,7 @@ final class AppModel: ObservableObject {
     }
     func shutdown() {
         startupTask?.cancel()
+        warmUpTask?.cancel()
         searchTask?.cancel(); workTask?.cancel(); stopPreview()
         for (_, url) in accessURLs { url.stopAccessingSecurityScopedResource() }
         accessURLs.removeAll()

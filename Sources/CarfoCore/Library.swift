@@ -295,6 +295,7 @@ public struct LibraryStore: Sendable {
     public var workingDirectory: URL { directory.appendingPathComponent("Working", isDirectory: true) }
     public var databaseURL: URL { directory.appendingPathComponent("library.sqlite3") }
     public var databaseBackupURL: URL { directory.appendingPathComponent("library.sqlite3.backup") }
+    public var vectorCacheURL: URL { directory.appendingPathComponent("search-vectors.bin") }
     public var manifestURL: URL { directory.appendingPathComponent("library.json") }
     public var backupURL: URL { directory.appendingPathComponent("library.json.backup") }
 
@@ -320,7 +321,7 @@ public struct LibraryStore: Sendable {
         // 1. If SQLite database exists, load directly from SQLite without reading/parsing legacy JSON
         if FileManager.default.fileExists(atPath: databaseURL.path) {
             let db = try database()
-            guard db.checkIntegrity() else {
+            guard db.checkIntegrity(quick: true) else {
                 connectionBox.close()
                 throw LibraryError.corrupted
             }
@@ -391,6 +392,30 @@ public struct LibraryStore: Sendable {
         guard !clips.isEmpty else { return }
         let db = try database()
         try db.saveClips(clips)
+    }
+
+    public func saveChanges(_ changes: [(previous: FootageClip, current: FootageClip)]) throws {
+        try database().saveChanges(changes)
+    }
+
+    /// Populates segments and transcripts onto an already-loaded metadata manifest without re-reading metadata.
+    public func loadSegmentsAndTranscripts(into manifest: inout LibraryManifest) throws {
+        guard FileManager.default.fileExists(atPath: databaseURL.path) else { return }
+        let db = try database()
+        try db.loadSegmentsAndTranscripts(into: &manifest)
+    }
+
+    /// Loads a zero-copy mmap SearchIndex paired with metadata clips if the sidecar cache matches SQLite's writeGeneration.
+    public func loadCachedSearchIndex(metadataClips: [FootageClip]) -> SearchIndex? {
+        guard FileManager.default.fileExists(atPath: vectorCacheURL.path),
+              let db = try? database() else { return nil }
+        return SearchIndex.loadBinaryCache(from: vectorCacheURL, expectedGeneration: db.writeGeneration(), metadataClips: metadataClips)
+    }
+
+    /// Persists the SearchIndex's contiguous vector matrices to a binary sidecar for instant mmap startup loading.
+    public func saveSearchIndexCache(_ index: SearchIndex) {
+        guard let db = try? database() else { return }
+        try? index.writeBinaryCache(to: vectorCacheURL, generation: db.writeGeneration())
     }
 
     /// Incremental save of a single segment and its cues.

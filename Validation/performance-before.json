@@ -1,0 +1,47 @@
+{
+  "build" : "2.0-candidate",
+  "cache" : "fresh databases; seven warm in-memory searches; no OS cache flush",
+  "date" : "2026-12-12T06:43:01Z",
+  "dimensions" : 768,
+  "hardware" : "arm64",
+  "measurements" : [
+    {
+      "clips" : 100,
+      "fullReadMS" : 5.9975829999999997,
+      "initialWriteMS" : 32.543582999999998,
+      "metadataReadMS" : 0.40325,
+      "segments" : 1000,
+      "singleSegmentWriteMS" : 3.7959170000000002,
+      "statsDeltaMS" : 0.0010839999999999999,
+      "textMedianMS" : 1.0256670000000001,
+      "vectorMedianMS" : 6.5248340000000002
+    },
+    {
+      "clips" : 500,
+      "fullReadMS" : 77.409958000000003,
+      "initialWriteMS" : 154.24825000000001,
+      "metadataReadMS" : 0.96654200000000001,
+      "segments" : 5000,
+      "singleSegmentWriteMS" : 2.6792500000000001,
+      "statsDeltaMS" : 0.00125,
+      "textMedianMS" : 5.1085000000000003,
+      "vectorMedianMS" : 13.301
+    },
+    {
+      "clips" : 1000,
+      "fullReadMS" : 160.65562499999999,
+      "initialWriteMS" : 307.16208399999999,
+      "metadataReadMS" : 1.9066669999999999,
+      "segments" : 10000,
+      "singleSegmentWriteMS" : 4.435333,
+      "statsDeltaMS" : 0.0011670000000000001,
+      "textMedianMS" : 10.605834,
+      "vectorMedianMS" : 26.715834000000001
+    }
+  ],
+  "memoryBytes" : 17179869184,
+  "os" : "Version 26.7.3 (Build 25G342)",
+  "peakRSSBytes" : 149536768,
+  "processors" : 8,
+  "scope" : "synthetic index only; excludes inference, UI rendering and media decoding"
+}

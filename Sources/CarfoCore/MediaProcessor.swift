@@ -30,9 +30,12 @@ public enum MediaError: LocalizedError {
 public enum MediaProcessor {
     public static func metadata(url: URL) async throws -> MediaMetadata {
         let asset = AVURLAsset(url: url)
+        return try await metadata(asset: asset, filename: url.lastPathComponent)
+    }
+    private static func metadata(asset: AVURLAsset, filename: String) async throws -> MediaMetadata {
         let duration = try await asset.load(.duration).seconds
         let video = try await asset.loadTracks(withMediaType: .video)
-        guard duration.isFinite, duration > 0, let track = video.first else { throw MediaError.unreadable(url.lastPathComponent) }
+        guard duration.isFinite, duration > 0, let track = video.first else { throw MediaError.unreadable(filename) }
         let size = try await track.load(.naturalSize)
         let transform = try await track.load(.preferredTransform)
         let bounds = CGRect(origin: .zero, size: size).applying(transform)
@@ -40,12 +43,47 @@ public enum MediaProcessor {
         let audio = try await asset.loadTracks(withMediaType: .audio)
         return MediaMetadata(duration: duration, width: Int(abs(bounds.width)), height: Int(abs(bounds.height)), frameRate: Double(fps), hasAudio: !audio.isEmpty)
     }
+    /// Opens a single AVURLAsset to read video metadata and write its thumbnail in one pass.
+    public static func metadataAndThumbnail(url: URL, thumbnailDestination: URL?) async throws -> MediaMetadata {
+        let asset = AVURLAsset(url: url)
+        let meta = try await metadata(asset: asset, filename: url.lastPathComponent)
+        if let thumbnailDestination {
+            let decoder = FrameDecoder(asset: asset)
+            try await decoder.write(at: min(1, meta.duration / 2), destination: thumbnailDestination)
+        }
+        return meta
+    }
     public static func frame(url: URL, at seconds: Double, destination: URL) async throws {
         let decoder = FrameDecoder(url: url)
         try await decoder.write(at: max(0, seconds), destination: destination)
     }
     public static func frames(url: URL, segment: VideoSegment, directory: URL, decoder: FrameDecoder? = nil) async throws -> [URL] {
         try await (decoder ?? FrameDecoder(url: url)).write(times: SegmentPlanner.sampleTimes(in: segment), directory: directory)
+    }
+    /// Extracts a sub-range from an existing 16 kHz mono PCM16 WAV via raw byte copy (<1 ms, zero codec decode).
+    public static func sliceWAV(from source: URL, offset: Double, duration: Double, destination: URL) throws {
+        let reader = try FileHandle(forReadingFrom: source)
+        defer { try? reader.close() }
+        let attrs = try FileManager.default.attributesOfItem(atPath: source.path)
+        let totalSize = (attrs[.size] as? Int64) ?? 0
+        guard totalSize > 44 else { throw MediaError.exportFailed }
+        let pcmTotal = Int(totalSize - 44)
+        let bytesPerSecond = 16000 * 2
+        let startByte = max(0, min(pcmTotal, Int(offset * 16000.0) * 2))
+        let requestedBytes = max(0, Int(duration * Double(bytesPerSecond))) & ~1
+        let count = min(pcmTotal - startByte, requestedBytes)
+        guard count > 0 else { throw MediaError.exportFailed }
+        try reader.seek(toOffset: UInt64(44 + startByte))
+        guard let pcmData = try reader.read(upToCount: count), !pcmData.isEmpty else { throw MediaError.exportFailed }
+        var wav = Data()
+        wav.reserveCapacity(44 + pcmData.count)
+        func string(_ value: String) { wav.append(contentsOf: value.utf8) }
+        func integer<T: FixedWidthInteger>(_ value: T) { var little = value.littleEndian; withUnsafeBytes(of: &little) { wav.append(contentsOf: $0) } }
+        string("RIFF"); integer(UInt32(36 + pcmData.count)); string("WAVEfmt "); integer(UInt32(16))
+        integer(UInt16(1)); integer(UInt16(1)); integer(UInt32(16000)); integer(UInt32(32000))
+        integer(UInt16(2)); integer(UInt16(16)); string("data"); integer(UInt32(pcmData.count))
+        wav.append(pcmData)
+        try wav.write(to: destination)
     }
     public static func audio(url: URL, segment: VideoSegment, destination: URL) async throws {
         try Task.checkCancellation()
@@ -107,14 +145,18 @@ public enum MediaProcessor {
 
 /// One generator serves all samples in a segment. A 100 ms tolerance avoids unrelated keyframes,
 /// falling back to exact decoding for VFR/long-GOP/near-EOF frames before giving up.
-public final class FrameDecoder {
+public final class FrameDecoder: @unchecked Sendable {
     private let asset: AVURLAsset
     private let generator: AVAssetImageGenerator
     private static let fastTolerance = 0.101
     private static let maxFallbackDeviation = 2.0
 
-    public init(url: URL) {
-        asset = AVURLAsset(url: url)
+    public convenience init(url: URL) {
+        self.init(asset: AVURLAsset(url: url))
+    }
+
+    public init(asset: AVURLAsset) {
+        self.asset = asset
         generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 640, height: 480)
@@ -164,10 +206,10 @@ public final class FrameDecoder {
             try await decodeExact(at: seconds, destination: destination)
         }
     }
-    public func write(times: [Double], directory: URL) async throws -> [URL] {
+    public func write(times: [Double], directory: URL, prefix: String = "frame") async throws -> [URL] {
         try Task.checkCancellation()
         let requested = times.map { CMTime(seconds: $0, preferredTimescale: 600) }
-        let destinations = times.indices.map { directory.appendingPathComponent("frame-\($0).jpg") }
+        let destinations = times.indices.map { directory.appendingPathComponent("\(prefix)-\($0).jpg") }
         var completed = Set<Int>()
         var retryIndices: [Int] = []
         do {
@@ -365,129 +407,190 @@ public enum LibraryScanner {
         }
         files.sort { $0.path < $1.path }
         await progress?(ScanProgress(processed: 0, total: files.count, clips: []))
-        var clips: [FootageClip] = []
-        var reported = 0
+
+        // Phase A: Fast sequential pass to resolve file attributes & deterministic cache/rename hits
+        enum PendingWork: Sendable {
+            case cached(index: Int, clip: FootageClip, url: URL, needsThumbnail: Bool)
+            case fresh(index: Int, id: UUID, url: URL, relativePath: String, size: Int64, date: Date, mediaType: MediaType)
+        }
+        var workItems: [PendingWork] = []
+        workItems.reserveCapacity(files.count)
+
         for (index, url) in files.enumerated() {
             try Task.checkCancellation()
             do {
-                if let clip = try await scanFile(url: url, folder: folder, root: root, old: old, signatures: &signatures, claimedIDs: &claimedIDs, thumbnails: thumbnails) {
-                    clips.append(clip)
-                    if let error = clip.transcriptError { errors.append("\(clip.name): \(error)") }
+                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                let size = Int64(values.fileSize ?? 0)
+                let date = values.contentModificationDate ?? .distantPast
+                let fileMediaType = MediaType.from(extension: url.pathExtension)
+                let standardizedURL = url.standardized
+                let resolvedURL = standardizedURL.path.hasPrefix(root.path + "/") ? standardizedURL : url.standardized.resolvingSymlinksInPath()
+                let relativePath: String
+                if resolvedURL.path.hasPrefix(root.path + "/") {
+                    relativePath = String(resolvedURL.path.dropFirst(root.path.count + 1))
+                } else if url.path.hasPrefix(folder.path + "/") {
+                    relativePath = String(url.path.dropFirst(folder.path.count + 1))
+                } else {
+                    relativePath = url.lastPathComponent
+                }
+
+                var matchedClip: FootageClip?
+                if let exact = old[url.path] ?? old[resolvedURL.path], exact.fileSize == size, abs(exact.modifiedAt.timeIntervalSince(date)) < 0.001 {
+                    matchedClip = exact
+                    claimedIDs.insert(exact.id)
+                } else if size > 0 {
+                    let sig = "\(size):\(Int64(date.timeIntervalSince1970))"
+                    if let candidates = signatures[sig], let matchIdx = candidates.firstIndex(where: { !claimedIDs.contains($0.id) }) {
+                        var candidate = candidates[matchIdx]
+                        signatures[sig]?.remove(at: matchIdx)
+                        claimedIDs.insert(candidate.id)
+                        candidate.path = resolvedURL.path
+                        candidate.relativePath = relativePath
+                        matchedClip = candidate
+                    }
+                }
+
+                if var cached = matchedClip {
+                    cached.mediaType = fileMediaType
+                    cached.path = resolvedURL.path
+                    cached.relativePath = relativePath
+                    if cached.thumbnail == nil && fileMediaType != .audio {
+                        cached.thumbnail = "\(cached.id.uuidString).jpg"
+                    }
+                    let needsThumb = cached.thumbnail.map { !FileManager.default.fileExists(atPath: thumbnails.appendingPathComponent($0).path) } ?? false
+                    cached.indexError = nil
+                    workItems.append(.cached(index: index, clip: cached, url: resolvedURL, needsThumbnail: needsThumb))
+                } else {
+                    let id = old[url.path]?.id ?? old[resolvedURL.path]?.id ?? UUID()
+                    workItems.append(.fresh(index: index, id: id, url: resolvedURL, relativePath: relativePath, size: size, date: date, mediaType: fileMediaType))
                 }
             } catch is CancellationError { throw CancellationError() }
             catch { errors.append("\(url.lastPathComponent): \(error.localizedDescription)") }
-            if let progress, (index + 1) % 10 == 0 || index + 1 == files.count {
-                await progress(ScanProgress(processed: index + 1, total: files.count, clips: Array(clips[reported...])))
-                reported = clips.count
-            }
-        }
-        return ScanReport(clips: clips, errors: errors)
-    }
-
-    private static func scanFile(url: URL, folder: FootageFolder, root: URL, old: [String: FootageClip], signatures: inout [String: [FootageClip]], claimedIDs: inout Set<UUID>, thumbnails: URL) async throws -> FootageClip? {
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
-        let size = Int64(values.fileSize ?? 0)
-        let date = values.contentModificationDate ?? .distantPast
-        let fileMediaType = MediaType.from(extension: url.pathExtension)
-        let standardizedURL = url.standardized.resolvingSymlinksInPath()
-        let relativePath: String
-        if standardizedURL.path.hasPrefix(root.path + "/") {
-            relativePath = String(standardizedURL.path.dropFirst(root.path.count + 1))
-        } else if url.path.hasPrefix(folder.path + "/") {
-            relativePath = String(url.path.dropFirst(folder.path.count + 1))
-        } else {
-            relativePath = url.lastPathComponent
         }
 
-        var matchedClip: FootageClip?
-        if let exact = old[url.path] ?? old[standardizedURL.path], exact.fileSize == size, abs(exact.modifiedAt.timeIntervalSince(date)) < 0.001 {
-            matchedClip = exact
-            claimedIDs.insert(exact.id)
-        } else if size > 0 {
-            let sig = "\(size):\(Int64(date.timeIntervalSince1970))"
-            if let candidates = signatures[sig], let index = candidates.firstIndex(where: { !claimedIDs.contains($0.id) }) {
-                var candidate = candidates[index]
-                signatures[sig]?.remove(at: index)
-                claimedIDs.insert(candidate.id)
-                candidate.path = standardizedURL.path
-                candidate.relativePath = relativePath
-                matchedClip = candidate
-            }
+        // Phase B: Bounded concurrent metadata + thumbnail extraction across CPU/Media-Engine workers
+        struct ItemOutcome: Sendable {
+            let index: Int
+            let clip: FootageClip?
+            let error: String?
         }
 
-        if var cached = matchedClip {
-            cached.mediaType = fileMediaType
-            cached.path = standardizedURL.path
-            cached.relativePath = relativePath
-            if cached.thumbnail == nil && fileMediaType != .audio {
-                cached.thumbnail = "\(cached.id.uuidString).jpg"
-            }
-            if let name = cached.thumbnail, !FileManager.default.fileExists(atPath: thumbnails.appendingPathComponent(name).path) {
-                switch fileMediaType {
-                case .image:
-                    try imageThumbnail(url: standardizedURL, destination: thumbnails.appendingPathComponent(name))
-                case .video:
-                    try await MediaProcessor.frame(url: standardizedURL, at: min(1, cached.duration / 2), destination: thumbnails.appendingPathComponent(name))
-                case .audio:
-                    break // Audio files have no visual thumbnail
+        let maxConcurrent = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        var orderedOutcomes: [(Int, FootageClip)] = []
+        orderedOutcomes.reserveCapacity(workItems.count)
+        var batchClips: [FootageClip] = []
+        var processedCount = 0
+        let totalCount = files.count
+
+        try await withThrowingTaskGroup(of: ItemOutcome.self) { group in
+            var nextToSubmit = 0
+            func submitNext() {
+                guard nextToSubmit < workItems.count else { return }
+                let item = workItems[nextToSubmit]
+                nextToSubmit += 1
+                group.addTask {
+                    try Task.checkCancellation()
+                    switch item {
+                    case .cached(let index, var cached, let url, let needsThumbnail):
+                        do {
+                            if needsThumbnail, let name = cached.thumbnail {
+                                switch cached.mediaType {
+                                case .image:
+                                    try imageThumbnail(url: url, destination: thumbnails.appendingPathComponent(name))
+                                case .video:
+                                    try await MediaProcessor.frame(url: url, at: min(1, cached.duration / 2), destination: thumbnails.appendingPathComponent(name))
+                                case .audio:
+                                    break
+                                }
+                            }
+                            refreshSubtitles(for: &cached)
+                            let err = cached.transcriptError.map { "\(cached.name): \($0)" }
+                            return ItemOutcome(index: index, clip: cached, error: err)
+                        } catch is CancellationError { throw CancellationError() }
+                        catch { return ItemOutcome(index: index, clip: nil, error: "\(url.lastPathComponent): \(error.localizedDescription)") }
+
+                    case .fresh(let index, let id, let url, let relativePath, let size, let date, let fileMediaType):
+                        do {
+                            let thumbnail = fileMediaType == .audio ? nil : "\(id.uuidString).jpg"
+                            switch fileMediaType {
+                            case .image:
+                                let dims = try imageMetadata(url: url)
+                                if let thumbnail {
+                                    try imageThumbnail(url: url, destination: thumbnails.appendingPathComponent(thumbnail))
+                                }
+                                let clip = FootageClip(
+                                    id: id, folderID: folder.id, path: url.path,
+                                    relativePath: relativePath,
+                                    fileSize: size, modifiedAt: date, duration: 0,
+                                    width: dims.width, height: dims.height, frameRate: 0, hasAudio: false,
+                                    thumbnail: thumbnail,
+                                    segments: [VideoSegment(start: 0, end: 0)],
+                                    mediaType: .image
+                                )
+                                return ItemOutcome(index: index, clip: clip, error: nil)
+
+                            case .audio:
+                                let meta = try await audioMetadata(url: url)
+                                var clip = FootageClip(
+                                    id: id, folderID: folder.id, path: url.path,
+                                    relativePath: relativePath,
+                                    fileSize: size, modifiedAt: date, duration: meta.duration,
+                                    width: 0, height: 0, frameRate: 0, hasAudio: true,
+                                    thumbnail: nil,
+                                    segments: SegmentPlanner.segments(duration: meta.duration),
+                                    mediaType: .audio
+                                )
+                                refreshSubtitles(for: &clip)
+                                let err = clip.transcriptError.map { "\(clip.name): \($0)" }
+                                return ItemOutcome(index: index, clip: clip, error: err)
+
+                            case .video:
+                                let thumbDest = thumbnail.map { thumbnails.appendingPathComponent($0) }
+                                let metadata = try await MediaProcessor.metadataAndThumbnail(url: url, thumbnailDestination: thumbDest)
+                                var clip = FootageClip(
+                                    id: id, folderID: folder.id, path: url.path,
+                                    relativePath: relativePath,
+                                    fileSize: size, modifiedAt: date, duration: metadata.duration,
+                                    width: metadata.width, height: metadata.height, frameRate: metadata.frameRate,
+                                    hasAudio: metadata.hasAudio, thumbnail: thumbnail,
+                                    segments: SegmentPlanner.segments(duration: metadata.duration),
+                                    mediaType: .video
+                                )
+                                refreshSubtitles(for: &clip)
+                                let err = clip.transcriptError.map { "\(clip.name): \($0)" }
+                                return ItemOutcome(index: index, clip: clip, error: err)
+                            }
+                        } catch is CancellationError { throw CancellationError() }
+                        catch { return ItemOutcome(index: index, clip: nil, error: "\(url.lastPathComponent): \(error.localizedDescription)") }
+                    }
                 }
             }
-            cached.indexError = nil
-            refreshSubtitles(for: &cached)
-            return cached
+
+            for _ in 0..<min(maxConcurrent, workItems.count) {
+                submitNext()
+            }
+
+            while let outcome = try await group.next() {
+                processedCount += 1
+                if let err = outcome.error { errors.append(err) }
+                if let clip = outcome.clip {
+                    orderedOutcomes.append((outcome.index, clip))
+                    batchClips.append(clip)
+                }
+                if let progress, (processedCount % 25 == 0 || processedCount == workItems.count) {
+                    await progress(ScanProgress(processed: processedCount, total: totalCount, clips: batchClips))
+                    batchClips.removeAll(keepingCapacity: true)
+                }
+                submitNext()
+            }
         }
 
-        let id = old[url.path]?.id ?? old[standardizedURL.path]?.id ?? UUID()
-        let thumbnail = fileMediaType == .audio ? nil : "\(id.uuidString).jpg"
-
-        switch fileMediaType {
-        case .image:
-            let dims = try imageMetadata(url: standardizedURL)
-            if let thumbnail {
-                try imageThumbnail(url: standardizedURL, destination: thumbnails.appendingPathComponent(thumbnail))
-            }
-            return FootageClip(
-                id: id, folderID: folder.id, path: standardizedURL.path,
-                relativePath: relativePath,
-                fileSize: size, modifiedAt: date, duration: 0,
-                width: dims.width, height: dims.height, frameRate: 0, hasAudio: false,
-                thumbnail: thumbnail,
-                segments: [VideoSegment(start: 0, end: 0)],
-                mediaType: .image
-            )
-
-        case .audio:
-            let meta = try await audioMetadata(url: standardizedURL)
-            var clip = FootageClip(
-                id: id, folderID: folder.id, path: standardizedURL.path,
-                relativePath: relativePath,
-                fileSize: size, modifiedAt: date, duration: meta.duration,
-                width: 0, height: 0, frameRate: 0, hasAudio: true,
-                thumbnail: nil,
-                segments: SegmentPlanner.segments(duration: meta.duration),
-                mediaType: .audio
-            )
-            refreshSubtitles(for: &clip)
-            return clip
-
-        case .video:
-            let metadata = try await MediaProcessor.metadata(url: standardizedURL)
-            if let thumbnail {
-                try await MediaProcessor.frame(url: standardizedURL, at: min(1, metadata.duration / 2), destination: thumbnails.appendingPathComponent(thumbnail))
-            }
-            var clip = FootageClip(
-                id: id, folderID: folder.id, path: standardizedURL.path,
-                relativePath: relativePath,
-                fileSize: size, modifiedAt: date, duration: metadata.duration,
-                width: metadata.width, height: metadata.height, frameRate: metadata.frameRate,
-                hasAudio: metadata.hasAudio, thumbnail: thumbnail,
-                segments: SegmentPlanner.segments(duration: metadata.duration),
-                mediaType: .video
-            )
-            refreshSubtitles(for: &clip)
-            return clip
+        if let progress, !batchClips.isEmpty {
+            await progress(ScanProgress(processed: totalCount, total: totalCount, clips: batchClips))
         }
+        orderedOutcomes.sort { $0.0 < $1.0 }
+        return ScanReport(clips: orderedOutcomes.map(\.1), errors: errors)
     }
 
     public static func refreshSubtitles(for clip: inout FootageClip) {

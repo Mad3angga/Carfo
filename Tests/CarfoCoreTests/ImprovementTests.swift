@@ -264,4 +264,236 @@ final class ImprovementTests: XCTestCase {
         XCTAssertEqual(results.first?.clip.id, transcribed.id)
         XCTAssertEqual(results.first?.matchedCue?.text, "kita istirahat dan berteduh")
     }
+
+    func testSearchIndexParityWithLegacySearchEngineAcrossAllModesAndEdgeCases() {
+        let folderA = UUID(), folderB = UUID()
+        let clips: [FootageClip] = [
+            FootageClip(folderID: folderA, path: "/koleksi/JALAN_berkábút.mov", relativePath: "Travel/JALAN_berkábút.mov", duration: 24, hasAudio: true, segments: [
+                VideoSegment(start: 0, end: 12, visualEmbedding: [0.2, 0.8], audioEmbedding: [0.1, 0.9]),
+                VideoSegment(start: 12, end: 24, visualEmbedding: [0.95, 0.05], audioEmbedding: [0.92, 0.08])
+            ], transcripts: [
+                TranscriptCue(start: 2, end: 4, text: "Kabutnya makin tebal ya"),
+                TranscriptCue(start: 5, end: 8, text: "Kita istirahat di pinggir jalan", embedding: [0.98, 0.02]),
+                TranscriptCue(start: 9, end: 11, text: "Ayo lanjut lagi")
+            ], transcribedAt: Date(), mediaType: .video),
+            FootageClip(folderID: folderB, path: "/DCIM/IMG0042.png", relativePath: "Photos/IMG0042.png", duration: 0, hasAudio: false, segments: [
+                VideoSegment(start: 0, end: 0, visualEmbedding: [0.85, 0.15])
+            ], mediaType: .image),
+            FootageClip(folderID: folderA, path: "/audio/hujan_deras.wav", relativePath: "SFX/hujan_deras.wav", duration: 15, hasAudio: true, segments: [
+                VideoSegment(start: 0, end: 15, audioEmbedding: [0.96, 0.04])
+            ], mediaType: .audio),
+            FootageClip(folderID: folderA, path: "/koleksi/pendidikan.mov", relativePath: "Edu/pendidikan.mov", duration: 12, hasAudio: true, segments: [
+                VideoSegment(start: 0, end: 12, visualEmbedding: [-0.9, 0.1], audioEmbedding: [-0.8, 0.2])
+            ], mediaType: .video)
+        ]
+
+        let index = SearchIndex(clips: clips)
+        XCTAssertTrue(index.hasVectors(for: .video))
+        XCTAssertTrue(index.hasVectors(for: .visual))
+        XCTAssertTrue(index.hasVectors(for: .sound))
+        XCTAssertTrue(index.hasVectors(for: .dialogue))
+
+        let queries: [(String, SearchMode, UUID?, [Float]?, [Float]?)] = [
+            ("jalan berkabut", .video, nil, nil, nil),
+            ("jalan", .video, folderA, [1, 0], nil),
+            ("unlabeled", .video, nil, [1, 0], nil),
+            ("0042", .visual, nil, nil, nil),
+            ("foto", .visual, folderB, [1, 0], nil),
+            ("hujan", .sound, nil, [1, 0], nil),
+            ("di", .dialogue, nil, nil, nil),
+            ("istirahat", .dialogue, nil, nil, [1, 0]),
+            ("berhenti santai", .dialogue, nil, nil, [1, 0]),
+            ("hujan", .dialogue, nil, nil, [1, 0]),
+            ("mismatch dim", .video, nil, [1, 0, 0], nil),
+            ("", .video, folderA, nil, nil)
+        ]
+
+        for (q, mode, folder, emb, textEmb) in queries {
+            let legacy = SearchEngine.search(clips: clips, query: q, mode: mode, folderID: folder, embedding: emb, textEmbedding: textEmb)
+            let fast = index.search(query: q, mode: mode, folderID: folder, embedding: emb, textEmbedding: textEmb)
+            XCTAssertEqual(fast.map(\.clip.id), legacy.map(\.clip.id), "Clip IDs differed for query '\(q)' mode \(mode)")
+            XCTAssertEqual(fast.map(\.matchedCue?.id), legacy.map(\.matchedCue?.id), "Cue IDs differed for query '\(q)' mode \(mode)")
+            for (f, l) in zip(fast, legacy) {
+                XCTAssertEqual(f.score, l.score, accuracy: 0.001, "Score differed for query '\(q)' mode \(mode)")
+            }
+        }
+    }
+
+    func testSearchIndexMmapBinaryCacheRoundTripAndInvalidation() throws {
+        let dir = try directory()
+        let store = try LibraryStore(directory: dir)
+        let folder = FootageFolder(path: "/Media")
+        var manifest = LibraryManifest()
+        manifest.folders = [folder]
+        manifest.clips = [
+            FootageClip(folderID: folder.id, path: "/Media/a.mov", duration: 24, hasAudio: true, segments: [
+                VideoSegment(start: 0, end: 12, visualEmbedding: [0, 1], audioEmbedding: [0, 1]),
+                VideoSegment(start: 12, end: 24, visualEmbedding: [1, 0], audioEmbedding: [1, 0])
+            ], mediaType: .video),
+            FootageClip(folderID: folder.id, path: "/Media/b.mov", duration: 12, hasAudio: true, segments: [
+                VideoSegment(start: 0, end: 12, visualEmbedding: [0.5, 0.5], audioEmbedding: [0.5, 0.5])
+            ], mediaType: .video)
+        ]
+        try store.save(manifest)
+
+        let built = SearchIndex(clips: manifest.clips)
+        store.saveSearchIndexCache(built)
+
+        let metadata = try store.database().loadManifest(metadataOnly: true)
+        let mapped = try XCTUnwrap(store.loadCachedSearchIndex(metadataClips: metadata.clips))
+        let res = mapped.search(query: "test", mode: .video, embedding: [1, 0])
+        XCTAssertEqual(res.count, 2)
+        XCTAssertEqual(res[0].clip.path, "/Media/a.mov")
+        XCTAssertEqual(res[0].segment?.start, 12)
+
+        // Mutating DB bumps writeGeneration and automatically invalidates stale mmap cache
+        var updatedSeg = manifest.clips[1].segments[0]
+        updatedSeg.visualEmbedding = [1, 0]
+        try store.saveSegment(clipID: manifest.clips[1].id, segment: updatedSeg)
+        XCTAssertNil(store.loadCachedSearchIndex(metadataClips: metadata.clips))
+    }
+
+    func testLocalEngineBase64Float32AndBatchOps() async throws {
+        let dir = try directory()
+        let script = dir.appendingPathComponent("f32_batch_worker.py")
+        let source = """
+        import base64, json, struct, sys
+        for line in sys.stdin:
+            r = json.loads(line)
+            op = r['op']
+            if op == 'verify':
+                res = {'backend': 'MLX'}
+            elif op == 'text':
+                vec = [1.0] + [0.0] * 767
+                res = {'embedding_f32': base64.b64encode(struct.pack('<768f', *vec)).decode('ascii')}
+            elif op == 'images_batch':
+                n = len(r['items'])
+                flat = []
+                for _ in range(n):
+                    flat.extend([1.0] + [0.0] * 767)
+                res = {'embeddings_f32': base64.b64encode(struct.pack(f'<{n*768}f', *flat)).decode('ascii'), 'count': n}
+            elif op == 'audio_batch':
+                n = len(r['segments'])
+                flat = []
+                for _ in range(n):
+                    flat.extend([0.0, 1.0] + [0.0] * 766)
+                res = {'embeddings_f32': base64.b64encode(struct.pack(f'<{n*768}f', *flat)).decode('ascii'), 'count': n}
+            else:
+                res = {'embedding': [1.0] + [0.0] * 767}
+            res['ok'] = True
+            res['id'] = r['id']
+            print(json.dumps(res), flush=True)
+        """
+        try Data(source.utf8).write(to: script)
+        let installation = LocalModelInstallation(modelDirectory: dir, pythonExecutable: URL(fileURLWithPath: "/usr/bin/python3"))
+        let engine = LocalEngine(installation: installation, script: script, logDirectory: dir)
+
+        let q = try await engine.embed(query: "pantai", mode: .video)
+        XCTAssertEqual(q.count, 768)
+        XCTAssertEqual(q[0], 1.0, accuracy: 0.0001)
+
+        let imgBatch = try await engine.embedImageBatch(items: [[dir], [dir], [dir]], maxSoftTokens: 70)
+        XCTAssertEqual(imgBatch.count, 3)
+        XCTAssertEqual(imgBatch[2][0], 1.0, accuracy: 0.0001)
+
+        let audBatch = try await engine.embedAudioBatch(audio: dir, segments: [(0, 12), (12, 24)])
+        XCTAssertEqual(audBatch.count, 2)
+        XCTAssertEqual(audBatch[1][1], 1.0, accuracy: 0.0001)
+        await engine.stop()
+    }
+
+    func testSliceWAVProducesValidSubrangeWithoutRedecoding() throws {
+        let dir = try directory()
+        let full = dir.appendingPathComponent("full.wav")
+        let slice = dir.appendingPathComponent("slice.wav")
+        // Build 4 seconds of 16 kHz mono PCM16 WAV (128,000 PCM bytes)
+        let pcmBytes = 4 * 16000 * 2
+        var wav = Data()
+        func str(_ s: String) { wav.append(contentsOf: s.utf8) }
+        func int<T: FixedWidthInteger>(_ v: T) { var le = v.littleEndian; withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) } }
+        str("RIFF"); int(UInt32(36 + pcmBytes)); str("WAVEfmt "); int(UInt32(16))
+        int(UInt16(1)); int(UInt16(1)); int(UInt32(16000)); int(UInt32(32000))
+        int(UInt16(2)); int(UInt16(16)); str("data"); int(UInt32(pcmBytes))
+        wav.append(Data(repeating: 0x2A, count: pcmBytes))
+        try wav.write(to: full)
+
+        try MediaProcessor.sliceWAV(from: full, offset: 1.0, duration: 2.0, destination: slice)
+        let out = try Data(contentsOf: slice)
+        XCTAssertEqual(out.count, 44 + 2 * 16000 * 2)
+        XCTAssertEqual(String(data: out.prefix(4), encoding: .ascii), "RIFF")
+        XCTAssertEqual(out[44], 0x2A)
+    }
+
+    func testSearchIndexFP16Fused768DimParityAndMmapRoundTrip() throws {
+        let dir = try directory()
+        let store = try LibraryStore(directory: dir)
+        let folderA = FootageFolder(path: "/FolderA")
+        let folderB = FootageFolder(path: "/FolderB")
+
+        func unitVec(seed: Int, dims: Int = 768) -> [Float] {
+            var v = [Float](repeating: 0, count: dims)
+            var state = UInt64(bitPattern: Int64(seed &* 6364136223846793005 &+ 1442695040888963407))
+            for i in 0..<dims {
+                state = state &* 2862933555777941757 &+ 3037000493
+                let f = Float(Int32(bitPattern: UInt32(truncatingIfNeeded: state >> 32))) / Float(Int32.max)
+                v[i] = f
+            }
+            return VectorMath.normalized(v) ?? v
+        }
+
+        // 40 clips x 8 segments = 320 video segments (>= 256 threshold to trigger fused FP16 NEON kernel)
+        var clips: [FootageClip] = []
+        for c in 0..<40 {
+            let fid = c % 2 == 0 ? folderA.id : folderB.id
+            let segs = (0..<8).map { s in
+                VideoSegment(
+                    start: Double(s * 12),
+                    end: Double((s + 1) * 12),
+                    visualEmbedding: unitVec(seed: c * 100 + s + 1),
+                    audioEmbedding: unitVec(seed: c * 100 + s + 5001)
+                )
+            }
+            clips.append(FootageClip(folderID: fid, path: "/Folder/clip_\(c).mov", duration: 96, hasAudio: true, segments: segs, mediaType: .video))
+        }
+        // Inject one strong dual-signal match to verify dual-signal boost parity
+        let targetVis = unitVec(seed: 99999)
+        var targetAud = targetVis
+        targetAud[1] += 0.1
+        targetAud = VectorMath.normalized(targetAud)!
+        clips[17].segments[5].visualEmbedding = targetVis
+        clips[17].segments[5].audioEmbedding = targetAud
+        // Inject one visual-only high match
+        clips[23].segments[2].visualEmbedding = targetVis
+        clips[23].segments[2].audioEmbedding = unitVec(seed: 77777)
+
+        var manifest = LibraryManifest()
+        manifest.folders = [folderA, folderB]
+        manifest.clips = clips
+        try store.save(manifest)
+
+        let built = SearchIndex(clips: clips)
+        store.saveSearchIndexCache(built)
+        let meta = try store.database().loadManifest(metadataOnly: true)
+        let mapped = try XCTUnwrap(store.loadCachedSearchIndex(metadataClips: meta.clips))
+
+        for folderScope in [nil, folderA.id, folderB.id] {
+            let legacy = SearchEngine.search(clips: clips, query: "unlabeled", mode: .video, folderID: folderScope, embedding: targetVis, limit: 15)
+            let fastBuilt = built.search(query: "unlabeled", mode: .video, folderID: folderScope, embedding: targetVis, limit: 15)
+            let fastMapped = mapped.search(query: "unlabeled", mode: .video, folderID: folderScope, embedding: targetVis, limit: 15)
+
+            XCTAssertEqual(fastBuilt.map(\.clip.id), legacy.map(\.clip.id))
+            XCTAssertEqual(fastMapped.map(\.clip.id), legacy.map(\.clip.id))
+            XCTAssertEqual(fastMapped.first?.segment?.start, legacy.first?.segment?.start)
+            for (f, l) in zip(fastBuilt, legacy) {
+                XCTAssertEqual(f.score, l.score, accuracy: 0.005)
+            }
+            for (m, l) in zip(fastMapped, legacy) {
+                XCTAssertEqual(m.score, l.score, accuracy: 0.005)
+            }
+        }
+        // Dual-signal match (clip 17) must beat visual-only match (clip 23)
+        let allResults = mapped.search(query: "unlabeled", mode: .video, embedding: targetVis, limit: 5)
+        XCTAssertEqual(allResults.first?.clip.id, clips[17].id)
+        XCTAssertEqual(allResults.first?.segment?.start, 60)
+    }
 }

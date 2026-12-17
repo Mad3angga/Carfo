@@ -199,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         searchPanel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         NotificationCenter.default.post(name: .carfoFocusSearch, object: nil)
+        model.warmEngineIfNeeded()
     }
     func hideSearch() { model.stopPreview(); searchPanel?.orderOut(nil) }
     func showSettings() {

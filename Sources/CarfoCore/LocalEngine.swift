@@ -20,6 +20,208 @@ public enum RequestPriority: Int, Sendable {
     case interactive = 1
 }
 
+/// Event-driven, non-blocking stdout line reader using kqueue (`DispatchSourceRead`).
+/// Eliminates polling sleep jitter while supporting instant cancellation, timeouts, and EOF detection.
+private final class PipeLineReader: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "id.carfo.engine-pipe", qos: .userInitiated)
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    private var source: DispatchSourceRead?
+    private var pending = Data()
+    private var closed = false
+    private var waiterID: UUID?
+    private var waiter: CheckedContinuation<Data?, Error>?
+    private var timeoutWork: DispatchWorkItem?
+    private let maxPendingBytes = 4_000_000
+
+    init(fileHandle: FileHandle) {
+        self.handle = fileHandle
+        let fd = fileHandle.fileDescriptor
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+        let readSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        readSource.setEventHandler { [weak self] in
+            self?.drainAvailable()
+        }
+        readSource.setCancelHandler {
+            try? fileHandle.close()
+        }
+        self.source = readSource
+        readSource.resume()
+    }
+
+    deinit {
+        close()
+    }
+
+    func close() {
+        var cont: CheckedContinuation<Data?, Error>?
+        var src: DispatchSourceRead?
+        lock.lock()
+        if !closed {
+            closed = true
+            timeoutWork?.cancel()
+            timeoutWork = nil
+            cont = waiter
+            waiter = nil
+            waiterID = nil
+            src = source
+            source = nil
+            handle = nil
+            pending.removeAll()
+        }
+        lock.unlock()
+        src?.cancel()
+        cont?.resume(returning: nil)
+    }
+
+    private func drainAvailable() {
+        var lineToDeliver: Data?
+        var deliverEOF = false
+        var contToResume: CheckedContinuation<Data?, Error>?
+        var shouldCancelSource: DispatchSourceRead?
+
+        lock.lock()
+        guard !closed, let fd = handle?.fileDescriptor else {
+            lock.unlock()
+            return
+        }
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        while true {
+            let count = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!, $0.count) }
+            if count > 0 {
+                pending.append(contentsOf: chunk.prefix(count))
+                if pending.count > maxPendingBytes {
+                    closed = true
+                    shouldCancelSource = source
+                    source = nil
+                    handle = nil
+                    pending.removeAll()
+                    deliverEOF = true
+                    break
+                }
+            } else if count == 0 {
+                closed = true
+                shouldCancelSource = source
+                source = nil
+                handle = nil
+                deliverEOF = true
+                break
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { break }
+                closed = true
+                shouldCancelSource = source
+                source = nil
+                handle = nil
+                deliverEOF = true
+                break
+            }
+        }
+
+        if let nl = pending.firstIndex(of: 10), let cont = waiter {
+            let line = Data(pending.prefix(upTo: nl))
+            pending.removeSubrange(...nl)
+            lineToDeliver = line
+            contToResume = cont
+            waiter = nil
+            waiterID = nil
+            timeoutWork?.cancel()
+            timeoutWork = nil
+        } else if deliverEOF, let cont = waiter {
+            contToResume = cont
+            waiter = nil
+            waiterID = nil
+            timeoutWork?.cancel()
+            timeoutWork = nil
+        }
+        lock.unlock()
+
+        shouldCancelSource?.cancel()
+        if let cont = contToResume {
+            if let line = lineToDeliver {
+                cont.resume(returning: line)
+            } else {
+                cont.resume(returning: nil)
+            }
+        }
+    }
+
+    private func cancelWaiter(id: UUID, error: Error) {
+        var cont: CheckedContinuation<Data?, Error>?
+        lock.lock()
+        if waiterID == id {
+            cont = waiter
+            waiter = nil
+            waiterID = nil
+            timeoutWork?.cancel()
+            timeoutWork = nil
+        }
+        lock.unlock()
+        cont?.resume(throwing: error)
+    }
+
+    private func popBufferedLine() -> (done: Bool, line: Data?) {
+        lock.withLock {
+            if let nl = pending.firstIndex(of: 10) {
+                let line = Data(pending.prefix(upTo: nl))
+                pending.removeSubrange(...nl)
+                return (true, line)
+            }
+            if closed {
+                return (true, nil)
+            }
+            return (false, nil)
+        }
+    }
+
+    func nextLine(deadline: Date) async throws -> Data? {
+        try Task.checkCancellation()
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else { throw EngineError.timedOut }
+
+        // Fast path: line already buffered in memory
+        let immediate = popBufferedLine()
+        if immediate.done {
+            return immediate.line
+        }
+
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, Error>) in
+                lock.withLock {
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    if let nl = pending.firstIndex(of: 10) {
+                        let line = Data(pending.prefix(upTo: nl))
+                        pending.removeSubrange(...nl)
+                        continuation.resume(returning: line)
+                        return
+                    }
+                    if closed {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    waiterID = id
+                    waiter = continuation
+                    let timer = DispatchWorkItem { [weak self] in
+                        self?.cancelWaiter(id: id, error: EngineError.timedOut)
+                    }
+                    timeoutWork = timer
+                    queue.asyncAfter(deadline: .now() + remaining, execute: timer)
+                }
+            }
+        } onCancel: {
+            self.cancelWaiter(id: id, error: CancellationError())
+        }
+    }
+}
+
 public actor LocalEngine {
     private struct Waiter {
         let id: UUID
@@ -28,8 +230,7 @@ public actor LocalEngine {
     }
     private var process: Process?
     private var input: FileHandle?
-    private var output: FileHandle?
-    private var pending = Data()
+    private var reader: PipeLineReader?
     private var idleTask: Task<Void, Never>?
     private var installation: LocalModelInstallation
     private let script: URL
@@ -41,6 +242,8 @@ public actor LocalEngine {
     private var cancelledWaiters = Set<UUID>()
     private var abandonedResponses = 0
     private let maxAbandonedResponses = 4
+    private var supportsImageBatch = true
+    private var supportsAudioBatch = true
     public let idleSeconds: TimeInterval
 
     public init(installation: LocalModelInstallation, script: URL, logDirectory: URL, idleSeconds: TimeInterval = 300) {
@@ -49,6 +252,7 @@ public actor LocalEngine {
     }
     deinit {
         idleTask?.cancel()
+        reader?.close()
         if process?.isRunning == true { process?.terminate() }
     }
     public func configure(_ value: LocalModelInstallation) {
@@ -57,8 +261,9 @@ public actor LocalEngine {
     private func terminateProcess() {
         abandonedResponses = 0
         if process?.isRunning == true { process?.terminate() }
-        try? input?.close(); try? output?.close()
-        process = nil; input = nil; output = nil; pending.removeAll()
+        try? input?.close()
+        reader?.close()
+        process = nil; input = nil; reader = nil
     }
     public func stop() {
         idleTask?.cancel(); idleTask = nil
@@ -69,6 +274,11 @@ public actor LocalEngine {
     public func purge() async {
         guard process?.isRunning == true else { return }
         _ = try? await request(["op": "purge"], timeout: 10, priority: .background, terminateOnCancel: false)
+    }
+    /// Asynchronously pre-warms the worker and loads model weights when idle so the first query is warm.
+    public func warmUp() async {
+        guard installation.isAvailable, process?.isRunning != true, requestOwner == nil else { return }
+        _ = try? await request(["op": "verify"], timeout: 60, priority: .background, terminateOnCancel: false)
     }
     private func acquireSlot(priority: RequestPriority) async throws -> UUID {
         try Task.checkCancellation()
@@ -146,8 +356,37 @@ public actor LocalEngine {
     public func embed(query: String, mode: SearchMode) async throws -> [Float] {
         try vector(await request(["op": "text", "text": mode.queryText(query)], priority: .interactive, terminateOnCancel: false))
     }
-    public func embed(frames: [URL]) async throws -> [Float] {
-        try vector(await request(["op": "images", "paths": frames.map(\.path)], priority: .background, terminateOnCancel: true))
+    public func embed(frames: [URL], maxSoftTokens: Int? = nil) async throws -> [Float] {
+        var payload: [String: Any] = ["op": "images", "paths": frames.map(\.path)]
+        if let maxSoftTokens { payload["max_soft_tokens"] = maxSoftTokens }
+        return try vector(await request(payload, priority: .background, terminateOnCancel: true))
+    }
+    /// Embeds multiple image/video segments in a single batched GPU forward pass.
+    /// Gracefully falls back to individual calls if talking to a legacy/mock worker.
+    public func embedImageBatch(items: [[URL]], maxSoftTokens: Int? = nil) async throws -> [[Float]] {
+        guard !items.isEmpty else { return [] }
+        if items.count == 1 {
+            return [try await embed(frames: items[0], maxSoftTokens: maxSoftTokens)]
+        }
+        if supportsImageBatch {
+            var payload: [String: Any] = ["op": "images_batch", "items": items.map { $0.map(\.path) }]
+            if let maxSoftTokens { payload["max_soft_tokens"] = maxSoftTokens }
+            do {
+                let response = try await request(payload, priority: .background, terminateOnCancel: true)
+                return try vectors(response, expectedCount: items.count)
+            } catch EngineError.invalidResponse {
+                supportsImageBatch = false
+            } catch EngineError.inference(let msg) where msg.contains("tidak dikenali") {
+                supportsImageBatch = false
+            }
+        }
+        var results: [[Float]] = []
+        results.reserveCapacity(items.count)
+        for frames in items {
+            try Task.checkCancellation()
+            results.append(try await embed(frames: frames, maxSoftTokens: maxSoftTokens))
+        }
+        return results
     }
     public func embed(audio: URL, offset: Double? = nil, duration: Double? = nil) async throws -> [Float] {
         var payload: [String: Any] = ["op": "audio", "path": audio.path]
@@ -155,15 +394,41 @@ public actor LocalEngine {
         if let duration { payload["duration"] = duration }
         return try vector(await request(payload, priority: .background, terminateOnCancel: true))
     }
-    /// Embeds transcript lines as retrieval documents, in batches to keep pipe responses small.
+    /// Embeds multiple audio segments from the same WAV file in a single batched GPU forward pass.
+    public func embedAudioBatch(audio: URL, segments: [(offset: Double, duration: Double)]) async throws -> [[Float]] {
+        guard !segments.isEmpty else { return [] }
+        if segments.count == 1 {
+            return [try await embed(audio: audio, offset: segments[0].offset, duration: segments[0].duration)]
+        }
+        if supportsAudioBatch {
+            let segPayloads: [[String: Any]] = segments.map { ["offset": $0.offset, "duration": $0.duration] }
+            let payload: [String: Any] = ["op": "audio_batch", "path": audio.path, "segments": segPayloads]
+            do {
+                let response = try await request(payload, priority: .background, terminateOnCancel: true)
+                return try vectors(response, expectedCount: segments.count)
+            } catch EngineError.invalidResponse {
+                supportsAudioBatch = false
+            } catch EngineError.inference(let msg) where msg.contains("tidak dikenali") {
+                supportsAudioBatch = false
+            }
+        }
+        var results: [[Float]] = []
+        results.reserveCapacity(segments.count)
+        for seg in segments {
+            try Task.checkCancellation()
+            results.append(try await embed(audio: audio, offset: seg.offset, duration: seg.duration))
+        }
+        return results
+    }
+    /// Embeds transcript lines as retrieval documents, in batches up to 64.
     public func embed(documents: [String]) async throws -> [[Float]] {
         var output: [[Float]] = []
-        for start in stride(from: 0, to: documents.count, by: 16) {
+        output.reserveCapacity(documents.count)
+        for start in stride(from: 0, to: documents.count, by: 64) {
             try Task.checkCancellation()
-            let batch = Array(documents[start..<min(documents.count, start + 16)]).map { "title: none | text: \($0)" }
+            let batch = Array(documents[start..<min(documents.count, start + 64)]).map { "title: none | text: \($0)" }
             let response = try await request(["op": "texts", "texts": batch], priority: .background, terminateOnCancel: true)
-            guard let rows = response["embeddings"] as? [[NSNumber]], rows.count == batch.count else { throw EngineError.invalidResponse }
-            output += try rows.map { try vector(["embedding": $0]) }
+            output += try vectors(response, expectedCount: batch.count)
         }
         return output
     }
@@ -203,13 +468,46 @@ public actor LocalEngine {
             return TranscriptCue(start: start, end: end, text: text.trimmingCharacters(in: .whitespacesAndNewlines))
         }
     }
+    private func decodeFloat32Base64(_ b64: String, expectedFloats: Int) throws -> [Float] {
+        guard let data = Data(base64Encoded: b64), data.count == expectedFloats * MemoryLayout<Float>.size else {
+            throw EngineError.invalidResponse
+        }
+        return [Float](unsafeUninitializedCapacity: expectedFloats) { buf, initialized in
+            _ = data.withUnsafeBytes { raw in
+                memcpy(buf.baseAddress!, raw.baseAddress!, data.count)
+            }
+            initialized = expectedFloats
+        }
+    }
     private func vector(_ response: [String: Any]) throws -> [Float] {
+        if let b64 = response["embedding_f32"] as? String {
+            let floats = try decodeFloat32Base64(b64, expectedFloats: 768)
+            guard let normalized = VectorMath.normalized(floats) else { throw EngineError.invalidResponse }
+            return normalized
+        }
         guard let values = response["embedding"] as? [NSNumber], values.count == 768,
               let normalized = VectorMath.normalized(values.map(\.floatValue)) else { throw EngineError.invalidResponse }
         return normalized
     }
+    private func vectors(_ response: [String: Any], expectedCount: Int) throws -> [[Float]] {
+        if let b64 = response["embeddings_f32"] as? String {
+            let flat = try decodeFloat32Base64(b64, expectedFloats: expectedCount * 768)
+            var out: [[Float]] = []
+            out.reserveCapacity(expectedCount)
+            for i in 0..<expectedCount {
+                let slice = Array(flat[(i * 768)..<((i + 1) * 768)])
+                guard let normalized = VectorMath.normalized(slice) else { throw EngineError.invalidResponse }
+                out.append(normalized)
+            }
+            return out
+        }
+        guard let rows = response["embeddings"] as? [[NSNumber]], rows.count == expectedCount else {
+            throw EngineError.invalidResponse
+        }
+        return try rows.map { try vector(["embedding": $0]) }
+    }
     private func start() throws {
-        if process?.isRunning == true { return }
+        if process?.isRunning == true, reader != nil { return }
         terminateProcess()
         guard let python = installation.pythonExecutable, let model = installation.modelDirectory else { throw EngineError.unavailable }
         let worker = Process()
@@ -230,9 +528,12 @@ public actor LocalEngine {
         defer { try? errorLog.close() }
         worker.standardError = errorLog
         try worker.run()
-        process = worker; input = incoming.fileHandleForWriting; output = outgoing.fileHandleForReading
-        pending.removeAll()
+        process = worker
+        input = incoming.fileHandleForWriting
+        reader = PipeLineReader(fileHandle: outgoing.fileHandleForReading)
         abandonedResponses = 0
+        supportsImageBatch = true
+        supportsAudioBatch = true
     }
     public func request(
         _ payload: [String: Any],
@@ -254,7 +555,7 @@ public actor LocalEngine {
             terminateProcess()
         }
         try start()
-        guard let input, output != nil else { throw EngineError.stopped }
+        guard let input, let currentReader = reader else { throw EngineError.stopped }
 
         let reqId = nextRequestId
         nextRequestId += 1
@@ -271,7 +572,7 @@ public actor LocalEngine {
         }
 
         let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
+        while true {
             guard requestOwner == owner else { throw EngineError.stopped }
             if Task.isCancelled {
                 if terminateOnCancel { terminateProcess() }
@@ -279,63 +580,43 @@ public actor LocalEngine {
                 throw CancellationError()
             }
 
-            if let newline = pending.firstIndex(of: 10) {
-                let line = pending.prefix(upTo: newline)
-                pending.removeSubrange(...newline)
-                guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
-                    terminateProcess()
-                    throw EngineError.invalidResponse
+            let line: Data?
+            do {
+                line = try await currentReader.nextLine(deadline: deadline)
+            } catch is CancellationError {
+                if requestOwner == owner {
+                    if terminateOnCancel { terminateProcess() }
+                    else { abandonedResponses += 1 }
                 }
-                if let resId = (object["id"] as? NSNumber)?.uint64Value ?? (object["id"] as? UInt64) {
-                    if resId != reqId {
-                        // Stale response from a cancelled or previous request; discard and continue
-                        if abandonedResponses > 0 { abandonedResponses -= 1 }
-                        continue
-                    }
-                } else if abandonedResponses > 0 {
-                    // Untagged response belonging to an abandoned request; discard and continue
-                    abandonedResponses -= 1
-                    continue
-                }
-                if object["ok"] as? Bool == false {
-                    throw EngineError.inference(object["error"] as? String ?? "Model tidak dapat memproses media ini.")
-                }
-                return object
+                throw CancellationError()
+            } catch EngineError.timedOut {
+                if requestOwner == owner { terminateProcess() }
+                throw EngineError.timedOut
             }
 
-            guard let currentOutput = self.output, let currentProcess = self.process, currentProcess.isRunning else {
+            guard requestOwner == owner else { throw EngineError.stopped }
+            guard let line else {
                 terminateProcess()
                 throw EngineError.stopped
             }
 
-            var descriptor = pollfd(fd: currentOutput.fileDescriptor, events: Int16(POLLIN), revents: 0)
-            let ready = Darwin.poll(&descriptor, 1, 0)
-            if ready > 0 {
-                var chunk = [UInt8](repeating: 0, count: 65536)
-                let count = chunk.withUnsafeMutableBytes { Darwin.read(currentOutput.fileDescriptor, $0.baseAddress!, $0.count) }
-                if count < 0 && errno == EINTR { continue }
-                guard count > 0 else { terminateProcess(); throw EngineError.stopped }
-                pending.append(contentsOf: chunk.prefix(count))
-                if pending.count > 2_000_000 { terminateProcess(); throw EngineError.invalidResponse }
-            } else if ready < 0 && errno != EINTR {
-                terminateProcess(); throw EngineError.stopped
-            } else {
-                if currentProcess.isRunning != true {
-                    terminateProcess()
-                    throw EngineError.stopped
-                }
-                // Yield the actor cooperatively
-                do { try await Task.sleep(for: .milliseconds(15)) }
-                catch {
-                    if requestOwner == owner {
-                        if terminateOnCancel { terminateProcess() }
-                        else { abandonedResponses += 1 }
-                    }
-                    throw error
-                }
+            guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                terminateProcess()
+                throw EngineError.invalidResponse
             }
+            if let resId = (object["id"] as? NSNumber)?.uint64Value ?? (object["id"] as? UInt64) {
+                if resId != reqId {
+                    if abandonedResponses > 0 { abandonedResponses -= 1 }
+                    continue
+                }
+            } else if abandonedResponses > 0 {
+                abandonedResponses -= 1
+                continue
+            }
+            if object["ok"] as? Bool == false {
+                throw EngineError.inference(object["error"] as? String ?? "Model tidak dapat memproses media ini.")
+            }
+            return object
         }
-        terminateProcess()
-        throw EngineError.timedOut
     }
 }

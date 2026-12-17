@@ -37,21 +37,57 @@ for count in [100, 500, 1000] {
     let (_, initialWrite) = try measured { try db.saveManifest(manifest) }
     let (_, metadataRead) = try measured { try db.loadManifest(metadataOnly: true) }
     let (_, fullRead) = try measured { try db.loadManifest() }
-    var textTimes: [Double] = [], vectorTimes: [Double] = []
-    for _ in 0..<7 {
-        textTimes.append(measured { SearchEngine.search(clips: manifest.clips, query: "clip 42") }.1)
-        vectorTimes.append(measured { SearchEngine.search(clips: manifest.clips, query: "unlabeled", embedding: vector) }.1)
+    let (searchIndex, indexBuildMS) = measured { SearchIndex(clips: manifest.clips) }
+    store.saveSearchIndexCache(searchIndex)
+    let (_, mmapLoadMS) = try measured {
+        let meta = try db.loadManifest(metadataOnly: true)
+        _ = store.loadCachedSearchIndex(metadataClips: meta.clips)
     }
+
+    // Warm up once, then run separate 7-iteration search passes so vector scans don't cold-evict lexical cache
+    _ = searchIndex.search(query: "clip 42")
+    _ = searchIndex.search(query: "unlabeled", embedding: vector)
+    var textTimes: [Double] = [], vectorTimes: [Double] = []
+    var legacyTextTimes: [Double] = [], legacyVectorTimes: [Double] = []
+    for _ in 0..<7 {
+        textTimes.append(measured { _ = searchIndex.search(query: "clip 42") }.1)
+    }
+    for _ in 0..<7 {
+        vectorTimes.append(measured { _ = searchIndex.search(query: "unlabeled", embedding: vector) }.1)
+    }
+    for _ in 0..<7 {
+        legacyTextTimes.append(measured { _ = SearchEngine.search(clips: manifest.clips, query: "clip 42") }.1)
+        legacyVectorTimes.append(measured { _ = SearchEngine.search(clips: manifest.clips, query: "unlabeled", embedding: vector) }.1)
+    }
+
+    // Measure steady-state incremental segment & clip-delta writes BEFORE WAL-truncating backup
+    var segWriteTimes: [Double] = []
+    var clipDeltaTimes: [Double] = []
     var segment = manifest.clips[0].segments[0]
-    segment.audioEmbedding = [0, 1] + Array(repeating: 0, count: 766)
-    let (_, incremental) = try measured { try db.saveSegment(clipID: manifest.clips[0].id, segment: segment) }
+    for iter in 0..<7 {
+        segment.audioEmbedding = [0, Float(iter + 1)] + Array(repeating: 0, count: 766)
+        segWriteTimes.append(try measured { try db.saveSegment(clipID: manifest.clips[0].id, segment: segment) }.1)
+    }
+    var prevClip = manifest.clips[0]
+    prevClip.segments[0] = segment
+    for iter in 0..<7 {
+        var nextClip = prevClip
+        nextClip.segments[0].audioEmbedding = [Float(iter + 1), 1] + Array(repeating: 0, count: 766)
+        clipDeltaTimes.append(try measured { try db.saveChanges([(previous: prevClip, current: nextClip)]) }.1)
+        prevClip = nextClip
+    }
+    let (_, backupMS) = try measured { try store.refreshBackup() }
+
     var stats = LibraryStats(manifest.clips)
     var changed = manifest.clips[0]
     changed.segments[0] = segment
     let (_, statsDelta) = measured { stats.replace(manifest.clips[0], with: changed) }
     rows.append(["clips": count, "segments": count * 10, "initialWriteMS": initialWrite,
-                 "metadataReadMS": metadataRead, "fullReadMS": fullRead, "textMedianMS": textTimes.sorted()[3],
-                 "vectorMedianMS": vectorTimes.sorted()[3], "singleSegmentWriteMS": incremental, "statsDeltaMS": statsDelta])
+                 "metadataReadMS": metadataRead, "fullReadMS": fullRead, "mmapIndexLoadMS": mmapLoadMS,
+                 "indexBuildMS": indexBuildMS, "backupMS": backupMS,
+                 "textMedianMS": textTimes.sorted()[3], "vectorMedianMS": vectorTimes.sorted()[3],
+                 "legacyTextMedianMS": legacyTextTimes.sorted()[3], "legacyVectorMedianMS": legacyVectorTimes.sorted()[3],
+                 "singleSegmentWriteMS": segWriteTimes.sorted()[3], "clipDeltaWriteMS": clipDeltaTimes.sorted()[3], "statsDeltaMS": statsDelta])
 }
 var usage = rusage()
 getrusage(RUSAGE_SELF, &usage)

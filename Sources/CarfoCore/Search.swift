@@ -236,8 +236,40 @@ public enum SearchEngine {
         }.prefix(limit))
     }
 
+    private static let idLocale = Locale(identifier: "id_ID")
+
+    public static func search(index: SearchIndex, query: String, mode: SearchMode = .video, folderID: UUID? = nil, embedding: [Float]? = nil, textEmbedding: [Float]? = nil, limit: Int = 40) -> [SearchResult] {
+        index.search(query: query, mode: mode, folderID: folderID, embedding: embedding, textEmbedding: textEmbedding, limit: limit)
+    }
+
     public static func normalized(_ value: String) -> String {
-        value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "id_ID"))
+        guard !value.isEmpty else { return "" }
+        // Fast path for pure ASCII: single UTF-8 pass with zero ICU/Locale/CharacterSet overhead.
+        var isASCII = true
+        for b in value.utf8 where b >= 128 {
+            isASCII = false
+            break
+        }
+        if isASCII {
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(value.utf8.count)
+            var pendingSpace = false
+            for b in value.utf8 {
+                if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+                    if pendingSpace && !bytes.isEmpty { bytes.append(32) }
+                    pendingSpace = false
+                    bytes.append(b)
+                } else if b >= 65 && b <= 90 {
+                    if pendingSpace && !bytes.isEmpty { bytes.append(32) }
+                    pendingSpace = false
+                    bytes.append(b &+ 32)
+                } else {
+                    pendingSpace = true
+                }
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        return value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: idLocale)
             .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
     }
 

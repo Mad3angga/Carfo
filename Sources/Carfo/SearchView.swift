@@ -1,6 +1,7 @@
 import AppKit
 import AVKit
 import CarfoCore
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -790,12 +791,11 @@ private struct ResultRow: View {
                         DragItemPreview(name: result.clip.name, iconName: mediaIcon, thumbnail: thumbImage)
                     })
                 HStack(spacing: 4) {
+                    let folderName = model.folderName(for: result.clip.folderID)
                     if result.clip.isImage {
-                        Text("\(result.clip.width)×\(result.clip.height) · \(model.library.folders.first { $0.id == result.clip.folderID }?.name ?? "Lokal")")
-                    } else if result.clip.isAudio {
-                        Text("\(timecode(result.segment?.start ?? 0))–\(timecode(result.segment?.end ?? result.clip.duration)) · \(model.library.folders.first { $0.id == result.clip.folderID }?.name ?? "Lokal")")
+                        Text("\(result.clip.width)×\(result.clip.height) · \(folderName)")
                     } else {
-                        Text("\(timecode(result.segment?.start ?? 0))–\(timecode(result.segment?.end ?? result.clip.duration)) · \(model.library.folders.first { $0.id == result.clip.folderID }?.name ?? "Lokal")")
+                        Text("\(timecode(result.segment?.start ?? 0))–\(timecode(result.segment?.end ?? result.clip.duration)) · \(folderName)")
                     }
                 }
                 .font(CarfoDesign.font(9)).lineLimit(1).opacity(selected ? 0.9 : 0.75)
@@ -1054,6 +1054,7 @@ final class ThumbnailCache: ObservableObject {
     @Published private(set) var revision = 0
     private var resolvedKeys: [String: String] = [:]
     private var resolvedKeyOrder: [String] = []
+    private var lastValidatedAt: [String: ContinuousClock.Instant] = [:]
     private var pending = Set<String>()
     private var pendingPublishRequests = Set<String>()
     private var justPublished = Set<String>()
@@ -1069,9 +1070,11 @@ final class ThumbnailCache: ObservableObject {
             resolvedKeyOrder.append(request)
         }
         resolvedKeys[request] = key
+        lastValidatedAt[request] = .now
         while resolvedKeyOrder.count > 600 {
             let evicted = resolvedKeyOrder.removeFirst()
             resolvedKeys.removeValue(forKey: evicted)
+            lastValidatedAt.removeValue(forKey: evicted)
         }
     }
 
@@ -1088,6 +1091,21 @@ final class ThumbnailCache: ObservableObject {
         }
     }
 
+    nonisolated private static func fileSignature(path: String) -> String {
+        let fd = Darwin.open(path, O_RDONLY)
+        if fd >= 0 {
+            defer { Darwin.close(fd) }
+            var st = stat()
+            if Darwin.fstat(fd, &st) == 0 {
+                return "\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)|\(st.st_size)|\(st.st_ino)"
+            }
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let modified = (attrs?[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        return "\(modified)|\(size)"
+    }
+
     func image(for url: URL, targetSize: CGSize? = nil, version: Double = 0) -> NSImage? {
         let size = targetSize ?? CGSize(width: 480, height: 480)
         let request = "\(url.path)|\(size.width)x\(size.height)|\(version)"
@@ -1095,14 +1113,23 @@ final class ThumbnailCache: ObservableObject {
         let previous = previousKey.flatMap { cache.object(forKey: $0 as NSString) }
         let wasCached = previous != nil
         if wasCached && justPublished.remove(request) != nil {
+            if version != 0 {
+                return previous
+            }
+            let currentSig = Self.fileSignature(path: url.path)
+            if previousKey == request + "|" + currentSig {
+                return previous
+            }
+        }
+        // When the caller provides an explicit file version (clip.modifiedAt), avoid re-statting on every SwiftUI redraw.
+        if wasCached && version != 0, let last = lastValidatedAt[request], last.duration(to: .now) < .seconds(5) {
             return previous
         }
         if pending.insert(request).inserted {
             Task { [weak self] in
                 let loaded = await Task.detached(priority: .utility) {
-                    let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-                    let modified = (attrs?[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
-                    let key = request + "|\(modified)|\(attrs?[.size] as? NSNumber ?? 0)"
+                    let sig = Self.fileSignature(path: url.path)
+                    let key = request + "|" + sig
                     return DecodedThumbnail(key: key, image: key == previousKey && wasCached ? nil : Self.loadDownsampled(url: url, maxPixelSize: max(size.width, size.height) * 2))
                 }.value
                 guard let self else { return }
@@ -1113,7 +1140,10 @@ final class ThumbnailCache: ObservableObject {
                     self.schedulePublish(for: request)
                 } else if loaded.key != previousKey {
                     self.resolvedKeys.removeValue(forKey: request)
+                    self.lastValidatedAt.removeValue(forKey: request)
                     if wasCached { self.schedulePublish(for: request) }
+                } else if wasCached {
+                    self.lastValidatedAt[request] = .now
                 }
             }
         }

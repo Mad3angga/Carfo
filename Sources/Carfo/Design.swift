@@ -12,8 +12,9 @@ enum CarfoDesign {
     static let secondary = Color(nsColor: secondaryNSColor)
     static let accent = Color(nsColor: adaptive((7/255, 90/255, 184/255), (121/255, 184/255, 255/255)))
     static let action = Color(nsColor: adaptive((8/255, 102/255, 216/255), (22/255, 105/255, 204/255)))
+    private static let hasInterFont: Bool = NSFont(name: "Inter", size: 12) != nil
     static func font(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        if NSFont(name: "Inter", size: size) != nil { return .custom("Inter", size: size).weight(weight) }
+        if hasInterFont { return .custom("Inter", size: size).weight(weight) }
         return .system(size: size, weight: weight)
     }
 }
